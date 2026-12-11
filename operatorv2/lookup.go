@@ -433,6 +433,16 @@ func (t *LookupOperator) Transform(dataset *types.DataSetv2, config string, othe
 		return nil, err
 	}
 
+	// The result rows are the left rows, so they keep the left rows' keys; the
+	// right-hand side's keys are not a column to join on or bring along.
+	sets, release := withoutRowKeysAll(otherSets)
+	defer release()
+	return keepRowKeys(dataset, func(dataset *types.DataSetv2) (*types.DataSetv2, error) {
+		return t.lookup(dataset, typedConfig, sets)
+	})
+}
+
+func (t *LookupOperator) lookup(dataset *types.DataSetv2, typedConfig *LookupConfiguration, otherSets map[string]*types.DataSetv2) (*types.DataSetv2, error) {
 	if _, ok := otherSets[typedConfig.TargetDataset]; !ok {
 		return nil, errors.New("target dataset not found")
 	}

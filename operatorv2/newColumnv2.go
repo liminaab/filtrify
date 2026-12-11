@@ -92,10 +92,22 @@ func (t *NewColumnOperatorv2) Transform(dataset *types.DataSetv2, config string,
 	if dataset == nil || dataset.Table == nil {
 		return nil, errors.New("cannot add a column to a nil dataset")
 	}
+	// Each row of a plain statement is an input row and keeps its key; a
+	// group-by statement makes new rows, which v1 leaves without keys.
+	if typedConfig.GroupBy != "" {
+		return dropRowKeys(dataset, func(dataset *types.DataSetv2) (*types.DataSetv2, error) {
+			return t.addColumn(dataset, typedConfig)
+		})
+	}
+	return keepRowKeys(dataset, func(dataset *types.DataSetv2) (*types.DataSetv2, error) {
+		return t.addColumn(dataset, typedConfig)
+	})
+}
 
+func (t *NewColumnOperatorv2) addColumn(dataset *types.DataSetv2, typedConfig *NewColumnConfiguration) (*types.DataSetv2, error) {
 	headers, columnTypeMap := schemaHeadersAndTypeMap(dataset)
 
-	typedConfig, err = nameNewColumn(typedConfig, headers)
+	typedConfig, err := nameNewColumn(typedConfig, headers)
 	if err != nil {
 		return nil, err
 	}

@@ -53,6 +53,20 @@ func TestRenameColumnv2(t *testing.T) {
 // one; transformation and assertions are otherwise identical. A v2 table has no
 // per-row keys (see rowsOf), so the key half has nothing to port and what is
 // left is exactly TestRenameColumnv2.
+// TestRenameColumnv2WithRowKey is v1's TestRenameColumnWithRowKey scenario: the same steps over the
+// same keyed data, with every result row's key compared to v1's.
 func TestRenameColumnv2WithRowKey(t *testing.T) {
 	TestRenameColumnv2(t)
+
+	out := assertRowKeysLikeV1(t, test.UAT1TestDataFormatted, []*types.TransformationStep{
+		stepOf(types.RenameColumn, `{"columns":{"Quantity":"renamedQuantity"}}`),
+	}, nil)
+	defer out.Release()
+	for _, r := range rowsOf(t, out).Rows {
+		if r.Key == nil {
+			continue // a row the input gave no key
+		}
+		assert.Regexp(t, `^row-\d+$`, *r.Key)
+	}
+	assert.True(t, out.HasRowKeys())
 }

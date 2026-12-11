@@ -361,6 +361,20 @@ func TestMultiConditionsLookupv2(t *testing.T) {
 // one; transformation and assertions are otherwise identical. A v2 table has no
 // per-row keys (see rowsOf), so the key half has nothing to port and what is
 // left is exactly TestBasicLookupv2.
+// TestBasicLookupv2WithRowKey is v1's TestBasicLookupWithRowKey scenario: the same steps over the
+// same keyed data, with every result row's key compared to v1's.
 func TestBasicLookupv2WithRowKey(t *testing.T) {
 	TestBasicLookupv2(t)
+
+	out := assertRowKeysLikeV1(t, test.UATLookupTestDataFormatted, []*types.TransformationStep{
+		stepOf(types.Lookup, `{"targetDataset":"Instrument Data","columns":[{"left":"Instrument ID","right":"Instrument ID"}]}`),
+	}, map[string][][]string{"Instrument Data": test.UATLookupJoinTestDataFormatted})
+	defer out.Release()
+	for _, r := range rowsOf(t, out).Rows {
+		if r.Key == nil {
+			continue // a row the input gave no key
+		}
+		assert.Regexp(t, `^row-\d+$`, *r.Key)
+	}
+	assert.True(t, out.HasRowKeys())
 }

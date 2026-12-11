@@ -24,7 +24,12 @@ func (t *CumulativeSumOperator) Transform(dataset *types.DataSetv2, config strin
 	if err != nil {
 		return nil, err
 	}
+	return keepRowKeys(dataset, func(dataset *types.DataSetv2) (*types.DataSetv2, error) {
+		return t.addRunningTotal(dataset, typedConfig)
+	})
+}
 
+func (t *CumulativeSumOperator) addRunningTotal(dataset *types.DataSetv2, typedConfig *CumulativeSumConfiguration) (*types.DataSetv2, error) {
 	theColumn := dataset.GetColumn(typedConfig.Column)
 	if theColumn == nil {
 		return nil, buildColumnNotExistsError(typedConfig.Column)

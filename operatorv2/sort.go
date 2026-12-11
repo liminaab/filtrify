@@ -97,7 +97,9 @@ func (t *SortOperator) Transform(dataset *types.DataSetv2, config string, _ map[
 	keys := make([]compute.SortKey, 0, len(typedConfig.OrderBy))
 	for _, c := range typedConfig.OrderBy {
 		idx := columnIndex(dataset, c.ColumnName)
-		if idx < 0 {
+		if idx < 0 || c.ColumnName == types.RowKeyColumnName {
+			// the row key column is not a column to order by; Take below moves it
+			// along with the rest of its row
 			continue
 		}
 		if !sortableTypes[dataset.Column(idx).DataType().ID()] {

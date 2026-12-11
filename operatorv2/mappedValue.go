@@ -40,6 +40,17 @@ func (t *MappedValueOperator) Transform(dataset *types.DataSetv2, config string,
 		return nil, err
 	}
 
+	// as with Lookup: the rows keep their keys, a map table's keys are not part
+	// of the map
+	sets, release := withoutRowKeysAll(otherSets)
+	defer release()
+	return keepRowKeys(dataset, func(dataset *types.DataSetv2) (*types.DataSetv2, error) {
+		return t.mapValues(dataset, typedConfig, sets)
+	})
+}
+
+func (t *MappedValueOperator) mapValues(dataset *types.DataSetv2, typedConfig *MappedValueConfiguration, otherSets map[string]*types.DataSetv2) (*types.DataSetv2, error) {
+	var err error
 	if _, ok := otherSets[typedConfig.TargetDataset]; !ok {
 		// let's not give up so fast
 		// data might be embedded in our configuration

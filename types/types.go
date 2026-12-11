@@ -72,7 +72,8 @@ func NewDataSetFromParquet(b []byte) (*DataSetv2, error) {
 	return &DataSetv2{table}, nil
 }
 
-// AddColumns returns a new DataSetv2 holding every column of t followed by cols.
+// AddColumns returns a new DataSetv2 holding every column of t followed by cols
+// (and then t's row key column, if it has one - see RowKeyColumnName).
 // Arrow tables are immutable, so t is left untouched and the caller keeps
 // ownership of both t and the columns it passed in - the new table takes its own
 // references, so release yours once you are done with them.
@@ -93,6 +94,9 @@ func (t *DataSetv2) AddColumns(cols ...*arrow.Column) (*DataSetv2, error) {
 		if c == nil {
 			return nil, errors.New("cannot add a nil column")
 		}
+		if c.Name() == RowKeyColumnName {
+			return nil, fmt.Errorf("column name %q is reserved for row keys", c.Name())
+		}
 		if int64(c.Len()) != numRows {
 			return nil, fmt.Errorf("column %q has %d rows, table has %d", c.Name(), c.Len(), numRows)
 		}
@@ -111,7 +115,12 @@ func (t *DataSetv2) AddColumns(cols ...*arrow.Column) (*DataSetv2, error) {
 		}
 	}()
 
+	// the row key column stays last, so the new columns go in front of it
+	keyIdx := t.rowKeyIndex()
 	for i := range t.NumCols() {
+		if int(i) == keyIdx {
+			continue
+		}
 		col := t.Column(int(i))
 		col.Retain()
 		newColumns = append(newColumns, *col)
@@ -119,6 +128,11 @@ func (t *DataSetv2) AddColumns(cols ...*arrow.Column) (*DataSetv2, error) {
 	for _, c := range cols {
 		c.Retain()
 		newColumns = append(newColumns, *c)
+	}
+	if keyIdx >= 0 {
+		col := t.Column(keyIdx)
+		col.Retain()
+		newColumns = append(newColumns, *col)
 	}
 
 	fields := make([]arrow.Field, len(newColumns))

@@ -95,6 +95,13 @@ func (t *GroupByOperator) Transform(dataset *types.DataSetv2, config string, _ m
 	if dataset == nil || dataset.Table == nil {
 		return nil, errors.New("cannot group by over a nil dataset")
 	}
+	// v1 rebuilds every row, detail rows included, without its key
+	return dropRowKeys(dataset, func(dataset *types.DataSetv2) (*types.DataSetv2, error) {
+		return t.groupBy(dataset, typedConfig)
+	})
+}
+
+func (t *GroupByOperator) groupBy(dataset *types.DataSetv2, typedConfig *GroupByConfiguration) (*types.DataSetv2, error) {
 	// Nothing to group, and no rows to read a type map off either. v1 is never
 	// called with an empty dataset - the transformer returns it untouched before
 	// reaching any operator - so there is no v1 behaviour to match here; handing

@@ -300,7 +300,14 @@ func (t *ChangeColumnTypeOperator) convertColumn(col *arrow.Column, config Conve
 	return *newCol, nil
 }
 
+// TransformInternal converts the configured columns, keeping every row's key.
 func (t *ChangeColumnTypeOperator) TransformInternal(dataset *types.DataSetv2, typedConfig *ChangeColumnTypeConfiguration) (*types.DataSetv2, error) {
+	return keepRowKeys(dataset, func(dataset *types.DataSetv2) (*types.DataSetv2, error) {
+		return t.convertColumns(dataset, typedConfig)
+	})
+}
+
+func (t *ChangeColumnTypeOperator) convertColumns(dataset *types.DataSetv2, typedConfig *ChangeColumnTypeConfiguration) (*types.DataSetv2, error) {
 	newColumns := make([]arrow.Column, dataset.NumCols())
 	// every column in newColumns is an owned reference - NewTable takes its own,
 	// so we hand ours back once we are done (or on the way out if we fail)

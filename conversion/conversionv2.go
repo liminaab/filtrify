@@ -177,7 +177,8 @@ func appendData(b array.Builder, data string, enforceType types.CellDataType, pa
 // [types.DataSetv2] holding the same data. Column order follows the order the
 // columns appear in the rows, and each column gets the Arrow type matching the
 // cell type its values carry - a column whose cells are all nil falls back to
-// the type declared in the dataset headers.
+// the type declared in the dataset headers. If any row has a Key, the keys
+// become the result's row keys (see [types.RowKeyColumnName]).
 func MigrateToV2(dataset *types.DataSet) (*types.DataSetv2, error) {
 	if dataset == nil {
 		return nil, errors.New("cannot migrate a nil dataset")
@@ -214,9 +215,23 @@ func MigrateToV2(dataset *types.DataSet) (*types.DataSetv2, error) {
 
 	rec := rowBuilder.NewRecordBatch()
 	defer rec.Release()
-	return &types.DataSetv2{
+	migrated := &types.DataSetv2{
 		Table: array.NewTableFromRecords(dataSchema, []arrow.RecordBatch{rec}),
-	}, nil
+	}
+
+	keys := make([]*string, len(dataset.Rows))
+	hasKeys := false
+	for i, row := range dataset.Rows {
+		if row != nil && row.Key != nil {
+			keys[i] = row.Key
+			hasKeys = true
+		}
+	}
+	if !hasKeys {
+		return migrated, nil
+	}
+	defer migrated.Release()
+	return migrated.WithRowKeys(keys)
 }
 
 // columnOrder lists every column of dataset once, in the order the rows hold

@@ -61,7 +61,13 @@ func (t *AggregateOperator) TransformWithConfig(dataset *types.DataSetv2, typedC
 	if dataset == nil || dataset.Table == nil {
 		return nil, errors.New("cannot aggregate a nil dataset")
 	}
+	// an aggregated row is no input row, so it has no key (as in v1)
+	return dropRowKeys(dataset, func(dataset *types.DataSetv2) (*types.DataSetv2, error) {
+		return t.aggregate(dataset, typedConfig)
+	})
+}
 
+func (t *AggregateOperator) aggregate(dataset *types.DataSetv2, typedConfig *AggregateConfiguration) (*types.DataSetv2, error) {
 	headers, columnTypeMap := schemaHeadersAndTypeMap(dataset)
 	query, resultTypeMap, err := buildAggregateQuery(typedConfig, headers, columnTypeMap)
 	if err != nil {

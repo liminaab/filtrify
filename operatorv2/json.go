@@ -53,7 +53,13 @@ func (t *JSONOperator) Transform(dataset *types.DataSetv2, config string, _ map[
 	if dataset == nil || dataset.Table == nil {
 		return nil, errors.New("cannot jsonify a nil dataset")
 	}
+	// the row keys stay the rows' keys; they are not a field to put in the object
+	return keepRowKeys(dataset, func(dataset *types.DataSetv2) (*types.DataSetv2, error) {
+		return t.jsonify(dataset, typedConfig)
+	})
+}
 
+func (t *JSONOperator) jsonify(dataset *types.DataSetv2, typedConfig *JSONConfiguration) (*types.DataSetv2, error) {
 	fieldMap := make(map[string]bool)
 	for _, field := range typedConfig.Fields {
 		fieldMap[field] = true

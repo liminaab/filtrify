@@ -26,12 +26,14 @@ func (t *RenameColumnOperator) Transform(dataset *types.DataSetv2, config string
 	if err != nil {
 		return nil, err
 	}
-	return rebuildColumns(dataset, func(name string) (string, bool) {
-		if newName, ok := typedConfig.Columns[name]; ok {
-			return newName, true
-		}
-		return name, true
-	}), nil
+	return keepRowKeys(dataset, func(dataset *types.DataSetv2) (*types.DataSetv2, error) {
+		return rebuildColumns(dataset, func(name string) (string, bool) {
+			if newName, ok := typedConfig.Columns[name]; ok {
+				return newName, true
+			}
+			return name, true
+		}), nil
+	})
 }
 
 func (t *RenameColumnOperator) buildConfiguration(config string) (*RenameColumnConfiguration, error) {

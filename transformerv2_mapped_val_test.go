@@ -161,6 +161,20 @@ func TestEmbeddedDataMappedValuev2(t *testing.T) {
 // one; transformation and assertions are otherwise identical. A v2 table has no
 // per-row keys (see rowsOf), so the key half has nothing to port and what is
 // left is exactly TestBasicMappedValuev2.
+// TestBasicMappedValuev2WithRowKey is v1's TestBasicMappedValueWithRowKey scenario: the same steps over the
+// same keyed data, with every result row's key compared to v1's.
 func TestBasicMappedValuev2WithRowKey(t *testing.T) {
 	TestBasicMappedValuev2(t)
+
+	out := assertRowKeysLikeV1(t, test.UATMappedValueTestDataFormatted, []*types.TransformationStep{
+		stepOf(types.MappedValue, `{"targetDataset":"Broker Mapped","mappedColumnName":"Broker ID","newColumnName":"Broker Mapped"}`),
+	}, map[string][][]string{"Broker Mapped": test.UATMappedValueMapTestDataFormatted})
+	defer out.Release()
+	for _, r := range rowsOf(t, out).Rows {
+		if r.Key == nil {
+			continue // a row the input gave no key
+		}
+		assert.Regexp(t, `^row-\d+$`, *r.Key)
+	}
+	assert.True(t, out.HasRowKeys())
 }

@@ -137,12 +137,18 @@ func buildColumnNotExistsError(column string) error {
 //
 // Transformv2 returns an empty dataset before reaching any operator, so the
 // difference only matters to a caller invoking an operator directly.
+//
+// The row key column is not one of the dataset's columns as far as a
+// configuration is concerned, so it is left out.
 func schemaHeadersAndTypeMap(dataset *types.DataSetv2) ([]string, map[string]types.CellDataType) {
-	cols := make([]string, dataset.NumCols())
+	cols := make([]string, 0, dataset.NumCols())
 	columnTypeMap := make(map[string]types.CellDataType, dataset.NumCols())
 	for i := range dataset.NumCols() {
 		col := dataset.Column(int(i))
-		cols[i] = col.Name()
+		if col.Name() == types.RowKeyColumnName {
+			continue
+		}
+		cols = append(cols, col.Name())
 		columnTypeMap[col.Name()] = conversion.FiltrifyType(col.DataType())
 	}
 	return cols, columnTypeMap

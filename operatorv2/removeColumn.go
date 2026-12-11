@@ -23,9 +23,11 @@ func (t *RemoveColumnOperator) TransformWithConfig(dataset *types.DataSetv2, typ
 	for _, c := range typedConfig.Columns {
 		remove[c] = true
 	}
-	return rebuildColumns(dataset, func(name string) (string, bool) {
-		return name, !remove[name]
-	}), nil
+	return keepRowKeys(dataset, func(dataset *types.DataSetv2) (*types.DataSetv2, error) {
+		return rebuildColumns(dataset, func(name string) (string, bool) {
+			return name, !remove[name]
+		}), nil
+	})
 }
 
 func (t *RemoveColumnOperator) Transform(dataset *types.DataSetv2, config string, _ map[string]*types.DataSetv2) (*types.DataSetv2, error) {

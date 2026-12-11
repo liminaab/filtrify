@@ -70,8 +70,22 @@ func TestBasicNewColumnv2WithInvalidConfiguration(t *testing.T) {
 // one; transformation and assertions are otherwise identical. A v2 table has no
 // per-row keys (see rowsOf), so the key half has nothing to port and what is
 // left is exactly TestBasicNewColumnv2.
+// TestBasicNewColumnv2WithRowKey is v1's TestBasicNewColumnWithRowKey scenario: the same steps over the
+// same keyed data, with every result row's key compared to v1's.
 func TestBasicNewColumnv2WithRowKey(t *testing.T) {
 	TestBasicNewColumnv2(t)
+
+	out := assertRowKeysLikeV1(t, test.UAT1TestDataFormatted, []*types.TransformationStep{
+		stepOf(types.NewColumn, "{\"statement\": \"`Instrument Type` AS `Test Column`\"}"),
+	}, nil)
+	defer out.Release()
+	for _, r := range rowsOf(t, out).Rows {
+		if r.Key == nil {
+			continue // a row the input gave no key
+		}
+		assert.Regexp(t, `^row-\d+$`, *r.Key)
+	}
+	assert.True(t, out.HasRowKeys())
 }
 
 func TestMathematicalNewColumnv2(t *testing.T) {

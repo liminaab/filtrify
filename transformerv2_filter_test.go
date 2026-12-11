@@ -563,6 +563,21 @@ func TestFilterTimeTypev2(t *testing.T) {
 // one; transformation and assertions are otherwise identical. A v2 table has no
 // per-row keys (see rowsOf), so the key half has nothing to port and what is
 // left is exactly TestBasicSingleWhereCriteriav2.
+// TestBasicWhereCriteriav2WithRowKey is v1's TestBasicWhereCriteriaWithRowKey scenario: the same steps over the
+// same keyed data, with every result row's key compared to v1's.
 func TestBasicWhereCriteriav2WithRowKey(t *testing.T) {
 	TestBasicSingleWhereCriteriav2(t)
+
+	out := assertRowKeysLikeV1(t, basicData, []*types.TransformationStep{
+		stepOf(types.ChangeColumnType, `{"columns":{"balance":{"targetType":1}}}`),
+		stepOf(types.Filter, `{"filterCriteria":{"criteria":{"field":"balance","operator":">","value":"300"}}}`),
+	}, nil)
+	defer out.Release()
+	for _, r := range rowsOf(t, out).Rows {
+		if r.Key == nil {
+			continue // a row the input gave no key
+		}
+		assert.Regexp(t, `^row-\d+$`, *r.Key)
+	}
+	assert.True(t, out.HasRowKeys())
 }

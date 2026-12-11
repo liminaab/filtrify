@@ -80,3 +80,50 @@ func TestTransformv2DoesNotLeak(t *testing.T) {
 		})
 	}
 }
+
+// TestTransformv2RowKeysDoNotLeak is TestTransformv2DoesNotLeak over keyed
+// inputs, plus the row key API itself.
+func TestTransformv2RowKeysDoNotLeak(t *testing.T) {
+	mem := memory.NewCheckedAllocator(memory.NewGoAllocator())
+	previous := types.Allocator
+	types.Allocator = mem
+	defer func() { types.Allocator = previous }()
+
+	in := keyedv2(t, test.UAT1TestDataFormatted, "row")
+	right := keyedv2(t, keyedRight, "right")
+	others := map[string]*types.DataSetv2{"right": right}
+
+	for _, steps := range [][]*types.TransformationStep{
+		keyedPipeline,
+		append(append([]*types.TransformationStep{}, keyedPipeline...),
+			stepOf(types.GroupBy, `{"groupby":["Instrument Type"],"select":[{"columns":["Quantity"],"method":"sumx"}]}`)),
+		{stepOf(types.Aggregate, `{"groupby":["Instrument Type"],"select":[{"columns":["Quantity"],"method":"sumx"}]}`)},
+		{stepOf(types.RenameColumn, `{"columns":{"Quantity":"`+types.RowKeyColumnName+`"}}`)}, // fails
+	} {
+		out, err := filtrify.Transformv2(in, steps, others)
+		if err == nil {
+			out.Release()
+		}
+	}
+
+	user := in.WithoutRowKeys()
+	again, err := user.WithRowKeysOf(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := again.SerializeToParquet()
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := types.NewDataSetFromParquet(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	back.Release()
+	again.Release()
+	user.Release()
+
+	in.Release()
+	right.Release()
+	mem.AssertSize(t, 0)
+}

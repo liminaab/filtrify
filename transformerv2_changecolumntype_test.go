@@ -271,6 +271,21 @@ func TestChangeColumnTypeCombinationsv2(t *testing.T) {
 // one; transformation and assertions are otherwise identical. A v2 table has no
 // per-row keys (see rowsOf), so the key half has nothing to port and what is
 // left is exactly TestChangeColumnTypev2.
+// TestChangeColumnTypev2WithRowKey is v1's TestChangeColumnTypeWithRowKey scenario: the same steps over the
+// same keyed data, with every result row's key compared to v1's.
 func TestChangeColumnTypev2WithRowKey(t *testing.T) {
 	TestChangeColumnTypev2(t)
+
+	out := assertRowKeysLikeV1(t, test.UAT1TestDataFormatted, []*types.TransformationStep{
+		stepOf(types.ChangeColumnType, `{"columns":{"Quantity":{"targetType":4,"stringNumericConfiguration":{"decimalSymbol":".","thousandSeperator":"","numberOfDecimals":0}}}}`),
+		stepOf(types.ChangeColumnType, `{"columns":{"Quantity":{"targetType":1}}}`),
+	}, nil)
+	defer out.Release()
+	for _, r := range rowsOf(t, out).Rows {
+		if r.Key == nil {
+			continue // a row the input gave no key
+		}
+		assert.Regexp(t, `^row-\d+$`, *r.Key)
+	}
+	assert.True(t, out.HasRowKeys())
 }

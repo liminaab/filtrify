@@ -77,8 +77,22 @@ func TestSortv2(t *testing.T) {
 // one; transformation and assertions are otherwise identical. A v2 table has no
 // per-row keys (see rowsOf), so the key half has nothing to port and what is
 // left is exactly TestSortv2.
+// TestSortv2WithRowKey is v1's TestSortWithRowKey scenario: the same steps over the
+// same keyed data, with every result row's key compared to v1's.
 func TestSortv2WithRowKey(t *testing.T) {
 	TestSortv2(t)
+
+	out := assertRowKeysLikeV1(t, test.UAT1TestDataFormatted, []*types.TransformationStep{
+		stepOf(types.Sort, `{"orderBy":[{"columnName":"Market Value (Base)","ascending":false}]}`),
+	}, nil)
+	defer out.Release()
+	for _, r := range rowsOf(t, out).Rows {
+		if r.Key == nil {
+			continue // a row the input gave no key
+		}
+		assert.Regexp(t, `^row-\d+$`, *r.Key)
+	}
+	assert.True(t, out.HasRowKeys())
 }
 
 func TestSortv2WithTime(t *testing.T) {

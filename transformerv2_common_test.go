@@ -25,11 +25,9 @@ import (
 // Two places where the two generations genuinely do not represent a value the
 // same way, and the affected assertions say so at the call site:
 //
-//   - A row key. v1 carries one per row (types.DataRow.Key) and the operators
-//     thread it through; a v2 table has no such notion at all. The "WithRowKey"
-//     tests are still ported - they exercise the same transform over the same
-//     data - but their one key assertion has nowhere to point, so it is dropped
-//     and noted in the test.
+//   - A row key. v1 carries one per row (types.DataRow.Key); a v2 table carries
+//     them in its key column (types.RowKeyColumnName). rowsOf turns that column
+//     back into DataRow.Key and leaves it out of the columns, as v1 does.
 //   - A time of day. v1 holds one as a time.Time whose date half is whatever the
 //     producer happened to leave there (time.Parse gives year 0 January 1,
 //     qlbridge's civil.Time path gives time.Date(0, 0, 0, ...)); arrow stores
@@ -42,6 +40,9 @@ func rowsOf(t *testing.T, ds *types.DataSetv2) *types.DataSet {
 	if ds == nil || ds.Table == nil {
 		t.Fatal("the transformation returned no dataset")
 	}
+	keys := ds.RowKeys()
+	ds = ds.WithoutRowKeys()
+	defer ds.Release()
 
 	numCols := int(ds.NumCols())
 	flats := make([]*flatTestColumn, numCols)
@@ -73,6 +74,9 @@ func rowsOf(t *testing.T, ds *types.DataSetv2) *types.DataSet {
 			}
 		}
 		out.Rows[r] = &types.DataRow{Columns: columns}
+		if keys != nil {
+			out.Rows[r].Key = keys[r]
+		}
 	}
 
 	return out

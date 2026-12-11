@@ -112,6 +112,11 @@ func InjectSQLFunctionv2(name string, f operatorv2.SQLFunction) error {
 // one per step. An injected operator has to follow the same contract as the
 // built-in ones (see types.DataSetv2): never release its input, and return a
 // reference the caller owns.
+//
+// Row keys (types.RowKeyColumnName, set with DataSetv2.WithRowKeys) go through
+// the built-in operators the way v1 carries DataRow.Key - see RowKeyColumnName
+// for which keep them. An injected operator gets the dataset with its key
+// column as it is and decides for itself.
 func Transformv2(dataset *types.DataSetv2, transformations []*types.TransformationStep, otherSets map[string]*types.DataSetv2) (*types.DataSetv2, error) {
 	if dataset == nil || dataset.Table == nil {
 		return nil, errors.New("cannot transform a nil dataset")

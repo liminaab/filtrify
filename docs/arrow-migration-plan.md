@@ -338,7 +338,8 @@ model forces it (no row keys; Time64 has no date; Date32 no clock - see
 `v2WantOverrides`).
 
 - The 10 `*WithRowKey` ports were `t.Skip`; each v1 RowKey test is its base
-  test plus key bookkeeping, so the ports now run the base v2 test.
+  test plus key bookkeeping, so the ports now run the base v2 test. (Phase 6:
+  they now run the v1 scenario with keys and compare every key to v1.)
 - `TestDateConversion2v2` checked only row 0; now every row, as v1.
 - Big-data tests (v1 and v2) never ran: a failed download left a 0-byte
   `/tmp/salesrecords.zip` that was then trusted forever (fixed: atomic download,
@@ -350,6 +351,114 @@ model forces it (no row keys; Time64 has no date; Date32 no clock - see
   it into `t.TempDir()`, a missing fixture fails instead of skipping, and the
   download helpers are gone. Big-data tests run with `make testbigdata` /
   `make testall` (not under `-short`).
+
+## Phase 6 — Row keys in v2 ✅ (2026-12-11)
+
+### What consumers need (monorepo survey, 2026-12-11)
+
+Only one consumer reads keys after Transform: exportmanager's
+`OnExportCompleted` write-back ("mark as sent"), and only when
+`UpdateReportingStatuses` is on.
+- `TransactionsDataService` sets `Key = "<tx id>"` and parses it back with
+  `strconv.ParseInt`. A nil key is logged and skipped.
+- `CapitalActivityDataService` sets `Key = "<PARENT_TYPE>:<id>"`. A nil key is
+  skipped silently.
+- `CashAccountsDataService` sets keys but never reads them.
+- Keys travel `Transform` → `mapToFinalOutput` (`newRow.Key = row.Key`) →
+  `models.DataSet.RowKeys` (JSON in DB, restored by position) → finalize.
+- No consumer expects a key on an aggregated row, and none relies on key
+  uniqueness. Keys never reach the proto or the UI.
+- importmanager, recon2, reporting and `libs/go` do not use keys.
+- Nobody calls the v2 API yet.
+
+So the v2 contract to reproduce is: **a nullable string per row that survives
+the pipeline wherever the output row descends from exactly one input row.**
+
+### v1 behaviour per operator (the target)
+
+| Operator | Key in v1 |
+|---|---|
+| Filter, NewColumn (row statements, and plain aggregates without GroupBy) | kept, via the hidden `reserved_limina_row_key` column |
+| Sort, RemoveColumn, RenameColumn, ChangeColumnType, CumulativeSum, JSON | kept (row copied) |
+| Lookup, MappedValue | left row's key; right side's keys ignored |
+| NewColumn with `GroupBy` | nil (rows come from the SQL result) |
+| Aggregate | nil |
+| GroupBy | nil on **every** row, detail rows included (`mergeDatasets` rebuilds rows without `Key`) |
+
+### Design (implemented): a reserved key column inside the Arrow table
+
+The key is an ordinary nullable `utf8` column named `reserved_limina_row_key`
+(v1's name, `types.RowKeyColumnName`), kept as the **last** column. It is
+never user data, but it moves with its row.
+
+Why a column rather than a side array on `DataSetv2`: Filter's query and
+Sort's `Take` carry it for free, it is v1's own mechanism, and `Share()` /
+Release and Parquet work unchanged.
+
+- [x] **API** (`types/rowkeys.go`):
+  - `WithRowKeys([]*string)`: appends the key column, or replaces an existing
+    one. It errors on a length mismatch.
+  - `RowKeys()`: nil when the dataset has no keys.
+  - `HasRowKeys()` and `WithoutRowKeys()`.
+  - `WithRowKeysOf(src)`: carries `src`'s key column over, row for row.
+  - `AddColumns` / `AddConstantColumn` insert in front of the key column and
+    reject the reserved name.
+- [x] **Parquet** (user decision): `SerializeToParquet` writes the key column
+  like any other. `NewDataSetFromParquet` reads it back, and since the name is
+  reserved it is treated as row keys again.
+- [x] **`conversion.MigrateToV2`** carries `DataRow.Key` (no key column if no
+  row has a key).
+- [x] **Operators** (`operatorv2/rowkeys.go`):
+  - Most operators run on the input *without* the key column, through
+    `keepRowKeys` (key column put back, row for row) or `dropRowKeys`. So no
+    configuration can name the key column, and no operator code had to learn
+    about it.
+  - Both helpers reject an output column under the reserved name (rename onto
+    it, an alias, a new column name).
+  - Filter selects the key column after the user columns, and the where clause
+    cannot name it. Sort ignores it as a sort column and `Take` moves it.
+  - `schemaHeadersAndTypeMap` skips it.
+
+| Operator | Row keys |
+|---|---|
+| Filter, Sort | carried natively |
+| NewColumn (no GroupBy), RemoveColumn, RenameColumn, ChangeColumnType, CumulativeSum, JSON | `keepRowKeys` |
+| Lookup, MappedValue | `keepRowKeys` (left keys); `otherSets` stripped of keys (`withoutRowKeysAll`) |
+| NewColumn with GroupBy, Aggregate, GroupBy | `dropRowKeys`: no key column. GroupBy drops keys on detail rows too, matching v1 (user decision K1) |
+| injected operators | get the dataset as it is (documented on `Transformv2`) |
+
+Naming the key column in a configuration is the same as naming a column that
+does not exist. Each operator then does what it does for any unknown column:
+- **Errors:** Filter, NewColumn, GroupBy, Aggregate, CumulativeSum,
+  MappedValue, Lookup.
+- **Ignores the name:** Sort, RemoveColumn, RenameColumn, ChangeColumnType,
+  and JSON fields.
+
+- [x] **Tests** (`transformerv2_rowkey_test.go`):
+  - `TestRowKeysMatchV1`: every operator, plus a 12-step pipeline and pipeline
+    → Aggregate / GroupBy → Filter, through v1 and v2 with the same keys
+    (every 5th nil, keyed right-hand sets). Keys are compared row by row, and
+    the v2 user data must equal the same run without keys.
+  - The 10 `*v2WithRowKey` ports run v1's scenario through the same check.
+  - `TestRowKeysAreNotUserData`: each way of naming the key column in a
+    configuration.
+  - `TestLookupDropsRightRowKeys`.
+  - `TestRowKeysAPI`: API, Parquet round trip, MigrateToV2.
+  - `TestRowKeysStayWithTheirRows`: 50k rows; each key is still next to its
+    own row after Filter, NewColumn, Sort, CumulativeSum and a chain.
+  - `TestTransformv2RowKeysDoNotLeak`: checked allocator, verified to fail
+    when a Release is removed.
+  - `rowsOf` maps the key column to `DataRow.Key`.
+  - Clean under `-tags=duckdb_arrow,assert` and `-race`.
+
+Found on the way (not key-related, added to the backlog): NewColumn with a
+`groupby` returns its groups in a different order on every run.
+
+### Consumer port note (exportmanager, when it moves to v2)
+
+The data services build the v2 set and then call `ds.WithRowKeys(keys)`.
+`mapToFinalOutput` must carry the key column when it re-maps columns.
+`NewDataSetFromTypedData` reads `RowKeys()`. The write-back code is unchanged.
 
 ## Phase 5 — Backlog (other audit findings, not yet scheduled)
 
@@ -368,9 +477,12 @@ Conversion / infrastructure:
 - [ ] v2 → v1 converter / `ToRawData` equivalent, if consumers need it.
 - [ ] v2 equivalents of `dataset/exported_data_set_utils.go` and
       `filter/exported_filter_utils.go`, if the consuming app uses them.
-- [ ] Row `Key` is not carried in v2; confirm no consumer depends on it.
+- [x] Row `Key` is not carried in v2 → done in Phase 6.
 
 Operators:
+- [ ] NewColumn with `groupby`: groups come back in random order on every run
+      (DuckDB GROUP BY without ORDER BY). Aggregate/GroupBy order groups by
+      first appearance; do the same here.
 - [ ] Lookup `appendArrayValue` (`lookup.go:75-141`) — support float32, decimal,
       list etc., or convert unsupported types to text.
 - [ ] JSON — timestamps rendered in UTC vs v1's original offset; decide and
@@ -390,6 +502,10 @@ Hygiene:
 ## Log
 
 Record decisions and finished work here (date — what — where).
+
+- 2026-12-11 — Phase 6 done: row keys as reserved last column; keepRowKeys/dropRowKeys wrappers; GroupBy drops keys like v1 (user decision); keys kept in Parquet (user decision); MigrateToV2 carries keys.
+
+- 2026-12-11 — Phase 6 planned: row keys as a hidden reserved column in the Arrow table; monorepo survey says only exportmanager's mark-as-sent write-back reads keys. Open: K1 (GroupBy detail-row keys), K2 (keys in parquet).
 
 - 2026-12-11 — Plan written from the v1/v2 operator audit. Objectify dropped from v2 scope.
 - 2026-12-11 — User decision: operators must stay v1 compatible (results, types, config).

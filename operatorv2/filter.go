@@ -396,8 +396,8 @@ func (t *FilterOperator) Transform(dataset *types.DataSetv2, config string, _ ma
 //     like O'Brien filters instead of failing to parse.
 //   - chainWith only accepts AND / OR (see buildWhereClause).
 //
-// v1 also carries a row key through the query; a v2 table has no row keys, so
-// there is nothing to carry.
+// Row keys are carried through the query, as v1 does: the key column is
+// selected after the user columns, but is not a field a criterion can name.
 func (t *FilterOperator) TransformTyped(dataset *types.DataSetv2, typedConfig *FilterConfiguration) (*types.DataSetv2, error) {
 	if dataset == nil || dataset.Table == nil {
 		return nil, errors.New("cannot filter a nil dataset")
@@ -405,16 +405,23 @@ func (t *FilterOperator) TransformTyped(dataset *types.DataSetv2, typedConfig *F
 
 	headers, colTypeMap := schemaHeadersAndTypeMap(dataset)
 
-	var sb strings.Builder
-	sb.WriteString("SELECT ")
-	sb.WriteString(quotedColumnList(headers))
-	sb.WriteString(" FROM ")
-	sb.WriteString(defaultTableName)
-	sb.WriteString(" WHERE ")
 	whereClause, err := t.buildWhereClause(typedConfig.FilterCriteria, colTypeMap)
 	if err != nil {
 		return nil, err
 	}
+
+	selected := headers
+	if dataset.HasRowKeys() {
+		selected = append(headers[:len(headers):len(headers)], types.RowKeyColumnName)
+		colTypeMap[types.RowKeyColumnName] = types.StringType
+	}
+
+	var sb strings.Builder
+	sb.WriteString("SELECT ")
+	sb.WriteString(quotedColumnList(selected))
+	sb.WriteString(" FROM ")
+	sb.WriteString(defaultTableName)
+	sb.WriteString(" WHERE ")
 	sb.WriteString(whereClause)
 	fullQuery := sb.String()
 
