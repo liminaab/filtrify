@@ -13,19 +13,6 @@ import (
 	"github.com/liminaab/filtrify/types"
 )
 
-var arrowToCell = map[arrow.DataType]types.CellDataType{
-	arrow.PrimitiveTypes.Int32:                                     types.IntType,
-	arrow.PrimitiveTypes.Int64:                                     types.LongType,
-	&arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "UTC"}: types.TimestampType,
-	arrow.BinaryTypes.String:                                       types.StringType,
-	arrow.PrimitiveTypes.Float64:                                   types.DoubleType,
-	arrow.FixedWidthTypes.Boolean:                                  types.BoolType,
-	arrow.Null:                                                     types.NilType,
-	arrow.BinaryTypes.LargeString:                                  types.ObjectType,
-	arrow.FixedWidthTypes.Date32:                                   types.DateType,
-	arrow.FixedWidthTypes.Time64us:                                 types.TimeOfDayType,
-}
-
 var cellToArrow = map[types.CellDataType]arrow.DataType{
 	types.IntType:       arrow.PrimitiveTypes.Int32,
 	types.LongType:      arrow.PrimitiveTypes.Int64,
@@ -39,13 +26,31 @@ var cellToArrow = map[types.CellDataType]arrow.DataType{
 	types.TimeOfDayType: arrow.FixedWidthTypes.Time64us,
 }
 
+// FiltrifyType returns the CellDataType an Arrow type stores. It matches on the type ID rather
+// than the type instance, so an equal type allocated on its own (not one of arrow's singletons)
+// resolves too. A type ArrowType never produces is NilType.
 func FiltrifyType(t arrow.DataType) types.CellDataType {
-	timestampType := (&arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "UTC"}).ID()
-	if t.ID() == timestampType {
+	switch t.ID() {
+	case arrow.INT32:
+		return types.IntType
+	case arrow.INT64:
+		return types.LongType
+	case arrow.TIMESTAMP:
 		return types.TimestampType
-	}
-	if dt, ok := arrowToCell[t]; ok {
-		return dt
+	case arrow.STRING:
+		return types.StringType
+	case arrow.FLOAT64:
+		return types.DoubleType
+	case arrow.BOOL:
+		return types.BoolType
+	case arrow.LARGE_STRING:
+		return types.ObjectType
+	case arrow.DATE32:
+		return types.DateType
+	case arrow.TIME64:
+		if t.(*arrow.Time64Type).Unit == arrow.Microsecond {
+			return types.TimeOfDayType
+		}
 	}
 	return types.NilType
 }
@@ -353,10 +358,19 @@ func appendCellValue(b array.Builder, cell *types.CellValue) error {
 		}
 		bb.Append(int32(cell.GetNumericVal()))
 	case *array.Int64Builder:
-		if !cell.IsNumeric() {
-			return fmt.Errorf("expected a numeric value, got %s", cell.DataType)
+		// integers are read directly: GetNumericVal goes through float64, which loses
+		// precision above 2^53
+		switch cell.DataType {
+		case types.LongType:
+			bb.Append(cell.LongValue)
+		case types.IntType:
+			bb.Append(int64(cell.IntValue))
+		default:
+			if !cell.IsNumeric() {
+				return fmt.Errorf("expected a numeric value, got %s", cell.DataType)
+			}
+			bb.Append(int64(cell.GetNumericVal()))
 		}
-		bb.Append(int64(cell.GetNumericVal()))
 	case *array.Float64Builder:
 		if !cell.IsNumeric() {
 			return fmt.Errorf("expected a numeric value, got %s", cell.DataType)

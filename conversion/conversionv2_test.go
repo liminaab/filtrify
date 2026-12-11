@@ -461,3 +461,34 @@ func TestConvertToTypedDatav2MatchesV1(t *testing.T) {
 		}
 	}
 }
+
+func TestFiltrifyTypeMatchesEqualTypes(t *testing.T) {
+	cases := map[string]struct {
+		arrowType arrow.DataType
+		want      types.CellDataType
+	}{
+		"int32":                {&arrow.Int32Type{}, types.IntType},
+		"int64":                {&arrow.Int64Type{}, types.LongType},
+		"float64":              {&arrow.Float64Type{}, types.DoubleType},
+		"bool":                 {&arrow.BooleanType{}, types.BoolType},
+		"string":               {&arrow.StringType{}, types.StringType},
+		"large string":         {&arrow.LargeStringType{}, types.ObjectType},
+		"timestamp":            {&arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "UTC"}, types.TimestampType},
+		"date32":               {&arrow.Date32Type{}, types.DateType},
+		"time64 microseconds":  {&arrow.Time64Type{Unit: arrow.Microsecond}, types.TimeOfDayType},
+		"time64 nanoseconds":   {&arrow.Time64Type{Unit: arrow.Nanosecond}, types.NilType},
+		"null":                 {&arrow.NullType{}, types.NilType},
+		"a type never written": {&arrow.Float32Type{}, types.NilType},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			assert2.Equal(t, tc.want, FiltrifyType(tc.arrowType))
+		})
+	}
+
+	// every type ArrowType writes reads back as the type it was written for
+	for _, ct := range []types.CellDataType{types.IntType, types.LongType, types.DoubleType, types.BoolType, types.StringType,
+		types.ObjectType, types.TimestampType, types.DateType, types.TimeOfDayType, types.NilType} {
+		assert2.Equal(t, ct, FiltrifyType(ArrowType(ct)), "round trip of %v", ct)
+	}
+}

@@ -472,12 +472,16 @@ Conversion / infrastructure:
       `TestConvertToTypedDatav2MatchesV1`.
 - [ ] `operatorv2/duckdb.go:584` — `int32(v)` with no overflow check; return an
       error or fall back to Int64 when the value doesn't fit.
-- [ ] `conversion/conversionv2.go:345` — `MigrateToV2` routes LongType through
-      float64; precision lost above 2^53. Use the int64 value directly.
-- [ ] `conversion.FiltrifyType` (`conversionv2.go:17,43`) — map keyed by type
+- [x] `conversion/conversionv2.go:345` — `MigrateToV2` routes LongType through
+      float64; precision lost above 2^53. Fixed: Int64 columns take
+      `LongValue` / `IntValue` directly (`TestMigrateToV2KeepsLongPrecision`).
+- [x] `conversion.FiltrifyType` (`conversionv2.go:17,43`) — map keyed by type
       pointer; switch on `dt.ID()` (+ unit) so non-singleton types resolve.
-- [ ] Duplicate CSV header names collapse in `typedHeaders` but stay duplicated
-      in the Arrow schema — reject or de-duplicate.
+      Fixed: a switch on the ID; Timestamp any unit, Time64 microseconds only,
+      as before (`TestFiltrifyTypeMatchesEqualTypes`).
+- [x] Duplicate CSV header names collapse in `typedHeaders` but stay duplicated
+      in the Arrow schema — fixed with the short-row fix: both columns are
+      kept, each with its own type, as v1 does.
 - [ ] `Transformv2` panics on a nil dataset / nil `.Table` — return an error.
 - [ ] v2 → v1 converter / `ToRawData` equivalent, if consumers need it.
 - [ ] v2 equivalents of `dataset/exported_data_set_utils.go` and
@@ -514,6 +518,8 @@ Hygiene:
 ## Log
 
 Record decisions and finished work here (date — what — where).
+
+- 2026-12-11 — Merged `feature/cdev-13177-lookup-reject-ambiguous` (which contains master's `c53a59f` date parsing) into arrow_migration, no conflicts. Ported to v2: ChangeColumnType's token-based Java layout conversion with one-or-two-digit parsing; Lookup `rejectAmbiguousMatches` (ambiguous rows unmatched, `__lookup_error.<left cols>` String column, v1's message), parity cases in `TestLookupV2MatchesV1`; the unknown-selected-column case is back in the parity set because v1 no longer panics. FiltrifyType switches on the type ID; MigrateToV2 keeps int64 precision.
 
 - 2026-12-11 — ConvertToTypedDatav2: short rows give nulls, duplicate header names keep their own types (by index); checkIfTimestamp no longer panics on short rows (v1 too). conversion/conversionv2_test.go.
 

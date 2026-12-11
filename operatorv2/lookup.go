@@ -40,7 +40,15 @@ type LookupConfiguration struct {
 	RemoveRightDatasetPrefix bool                    `json:"removeRightDatasetPrefix"`
 	SelectedColumns          []string                `json:"selectedColumns"`
 	TargetDatasetFilters     map[string]LookupFilter `json:"targetDatasetFilters"`
+	// RejectAmbiguousMatches leaves a row unmatched when its key matches more than one
+	// target row, instead of taking the first match, and adds a LookupErrorColumnPrefix
+	// column to every row holding the reason (empty when the row was not ambiguous).
+	RejectAmbiguousMatches bool `json:"rejectAmbiguousMatches"`
 }
+
+// LookupErrorColumnPrefix prefixes the column RejectAmbiguousMatches adds; the rest of
+// the name is the lookup's left join columns, comma separated.
+const LookupErrorColumnPrefix = "__lookup_error."
 
 // appendArrayValue copies slot i of arr into b. Both must have the same type -
 // every call site builds b out of the source column's own data type.
@@ -336,10 +344,12 @@ func (t *LookupOperator) mergeSets(left *types.DataSetv2, right *types.DataSetv2
 	// this is what turns the join from O(len(left)*len(right)) into O(len(left)+len(right)).
 	// Only the first row per key is kept, matching the original loop's "first match wins" order.
 	rightByKey := make(map[string]int64, len(rightKeys))
+	matchCount := make(map[string]int, len(rightKeys))
 	for row, key := range rightKeys {
 		if !rightUsable[row] {
 			continue
 		}
+		matchCount[key]++
 		if _, exists := rightByKey[key]; !exists {
 			rightByKey[key] = int64(row)
 		}
@@ -347,14 +357,29 @@ func (t *LookupOperator) mergeSets(left *types.DataSetv2, right *types.DataSetv2
 
 	// matches[i] is the right row left row i joins to, or -1 for a nil merge
 	matches := make([]int64, left.NumRows())
+	// lookupErrors[i] is why left row i was left unmatched, nil when it was not ambiguous
+	var lookupErrors []*string
+	if config.RejectAmbiguousMatches {
+		lookupErrors = make([]*string, left.NumRows())
+	}
 	for row := range matches {
 		matches[row] = -1
 		if !leftUsable[row] {
 			continue
 		}
-		if rightRow, found := rightByKey[leftKeys[row]]; found {
-			matches[row] = rightRow
+		rightRow, found := rightByKey[leftKeys[row]]
+		if !found {
+			continue
 		}
+		if count := matchCount[leftKeys[row]]; config.RejectAmbiguousMatches && count > 1 {
+			msg, err := t.ambiguousMatchMessage(left, int64(row), leftNames, rightNames, count, config)
+			if err != nil {
+				return nil, err
+			}
+			lookupErrors[row] = &msg
+			continue
+		}
+		matches[row] = rightRow
 	}
 
 	// how many columns the right side contributes
@@ -414,6 +439,10 @@ func (t *LookupOperator) mergeSets(left *types.DataSetv2, right *types.DataSetv2
 		newColumns = append(newColumns, *placeholderColumn(fmt.Sprintf("column_%d", i), left.NumRows()))
 	}
 
+	if config.RejectAmbiguousMatches {
+		newColumns = append(newColumns, *lookupErrorColumn(LookupErrorColumnPrefix+strings.Join(leftNames, ","), lookupErrors))
+	}
+
 	fields := make([]arrow.Field, len(newColumns))
 	for i := range newColumns {
 		fields[i] = newColumns[i].Field()
@@ -424,6 +453,43 @@ func (t *LookupOperator) mergeSets(left *types.DataSetv2, right *types.DataSetv2
 	return &types.DataSetv2{
 		mergedTable,
 	}, nil
+}
+
+// ambiguousMatchMessage says which key of left row row matched count target rows, in
+// v1's wording: the key values are rendered as v1 renders them and quoted.
+func (t *LookupOperator) ambiguousMatchMessage(left *types.DataSetv2, row int64, leftNames []string, rightNames []string, count int, config *LookupConfiguration) (string, error) {
+	values := make([]string, len(leftNames))
+	for i, name := range leftNames {
+		col := left.GetColumn(name)
+		if col == nil {
+			return "", buildColumnNotExistsError(name)
+		}
+		arr, idx, _ := newFlatColumn(col).at(row)
+		values[i] = strconv.Quote(jsonCellText(arr, idx))
+	}
+	return fmt.Sprintf("%s matches %d rows in %s on %s", strings.Join(values, ", "), count, config.TargetDataset, strings.Join(rightNames, ", ")), nil
+}
+
+// lookupErrorColumn builds the String column RejectAmbiguousMatches adds, null where a
+// row has no error. The returned column is an owned reference - the caller releases it.
+func lookupErrorColumn(name string, lookupErrors []*string) *arrow.Column {
+	builder := array.NewStringBuilder(types.Allocator)
+	defer builder.Release()
+	builder.Reserve(len(lookupErrors))
+	for _, e := range lookupErrors {
+		if e == nil {
+			builder.AppendNull()
+			continue
+		}
+		builder.Append(*e)
+	}
+	arr := builder.NewArray()
+	defer arr.Release()
+
+	field := arrow.Field{Name: name, Type: arrow.BinaryTypes.String, Nullable: true}
+	chunked := arrow.NewChunked(field.Type, []arrow.Array{arr}) // retains arr
+	defer chunked.Release()
+	return arrow.NewColumn(field, chunked) // retains chunked
 }
 
 func (t *LookupOperator) Transform(dataset *types.DataSetv2, config string, otherSets map[string]*types.DataSetv2) (*types.DataSetv2, error) {

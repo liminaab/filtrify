@@ -544,6 +544,85 @@ func TestLookupV2MatchesV1(t *testing.T) {
 				},
 			},
 		},
+		{
+			// v1 and v2 fill the slots the configuration promised but the right
+			// side cannot produce with "column_%d" placeholders
+			name: "a selected column the right dataset does not have",
+			config: &LookupConfiguration{
+				TargetDataset: "Instrument Data",
+				Columns: []*JoinColumn{
+					{Left: "Instrument ID", Right: "Instrument ID"},
+				},
+				SelectedColumns: []string{"Region", "No Such Column"},
+			},
+		},
+		{
+			name: "ambiguous matches rejected",
+			config: &LookupConfiguration{
+				TargetDataset: "Instrument Data",
+				Columns: []*JoinColumn{
+					{Left: "ISIN", Right: "ISIN"},
+				},
+				RejectAmbiguousMatches: true,
+			},
+		},
+		{
+			name: "ambiguous matches rejected on a composite key",
+			config: &LookupConfiguration{
+				TargetDataset: "Instrument Data",
+				Columns: []*JoinColumn{
+					{Left: "ISIN", Right: "ISIN"},
+					{Left: "Currency", Right: "Currency"},
+				},
+				RejectAmbiguousMatches: true,
+			},
+		},
+		{
+			name: "ambiguous matches rejected with selected columns and the prefix removed",
+			left: [][]string{
+				{"Entity", "Amount"},
+				{"unique", "1"},
+				{"O'Brien", "2"},
+				{"missing", "3"},
+				{"", "4"},
+			},
+			right: [][]string{
+				{"id", "external_id"},
+				{"10", "unique"},
+				{"20", "O'Brien"},
+				{"30", "O'Brien"},
+			},
+			config: &LookupConfiguration{
+				TargetDataset: "legal_entities",
+				Columns: []*JoinColumn{
+					{Left: "Entity", Right: "external_id"},
+				},
+				SelectedColumns:          []string{"id", "No Such Column"},
+				RemoveRightDatasetPrefix: true,
+				RejectAmbiguousMatches:   true,
+			},
+		},
+		{
+			name: "ambiguous matches take the first match without the flag",
+			left: [][]string{
+				{"Entity", "Amount"},
+				{"unique", "1"},
+				{"O'Brien", "2"},
+			},
+			right: [][]string{
+				{"id", "external_id"},
+				{"10", "unique"},
+				{"20", "O'Brien"},
+				{"30", "O'Brien"},
+			},
+			config: &LookupConfiguration{
+				TargetDataset: "legal_entities",
+				Columns: []*JoinColumn{
+					{Left: "Entity", Right: "external_id"},
+				},
+				SelectedColumns: []string{"id"},
+			},
+		},
 	}
 
 	for _, c := range cases {
@@ -556,82 +635,6 @@ func TestLookupV2MatchesV1(t *testing.T) {
 			}
 			runParityCase(t, c)
 		})
-	}
-}
-
-// A selectedColumns entry naming a column the right dataset doesn't have asks
-// for more columns than the join can produce. v1 crashes on it whenever any
-// left row fails to match: mergeRows fills the leftover slots with "column_%d"
-// placeholders but mergeNilRow doesn't, so buildHeaders dereferences a nil
-// column. v2 keeps v1's placeholder behaviour for every row instead, which is
-// the only part of v1 that is actually reachable - so this case is deliberately
-// out of the parity set above, and pinned here on its own.
-func TestLookupV2FillsPlaceholdersForUnknownSelectedColumns(t *testing.T) {
-	cfg := `{"targetDataset":"Instrument Data","columns":[{"left":"Instrument ID",` +
-		`"right":"Instrument ID"}],"selectedColumns":["Region","No Such Column"]}`
-
-	// v1 panics instead of returning, so pin that first - if it ever gets
-	// fixed this test should be folded back into the parity set
-	v1Panicked := func() (panicked bool) {
-		defer func() {
-			if recover() != nil {
-				panicked = true
-			}
-		}()
-		leftV1, err := conversion.ConvertToTypedData(lookupLeftData, true, true, nil, true)
-		if err != nil {
-			t.Fatalf("v1 left conversion failed: %v", err)
-		}
-		rightV1, err := conversion.ConvertToTypedData(lookupRightData, true, true, nil, true)
-		if err != nil {
-			t.Fatalf("v1 right conversion failed: %v", err)
-		}
-		_, _ = (&operator.LookupOperator{}).Transform(leftV1, cfg,
-			map[string]*types.DataSet{"Instrument Data": rightV1})
-		return false
-	}()
-	if !v1Panicked {
-		t.Errorf("v1 no longer panics on an unknown selected column - " +
-			"move this case back into TestLookupV2MatchesV1")
-	}
-
-	left, err := conversion.ConvertToTypedDatav2(lookupLeftData, true, true, nil, true)
-	if err != nil {
-		t.Fatalf("left conversion failed: %v", err)
-	}
-	right, err := conversion.ConvertToTypedDatav2(lookupRightData, true, true, nil, true)
-	if err != nil {
-		t.Fatalf("right conversion failed: %v", err)
-	}
-	out, err := (&LookupOperator{}).Transform(left, cfg,
-		map[string]*types.DataSetv2{"Instrument Data": right})
-	if err != nil {
-		t.Fatalf("v2 lookup failed: %v", err)
-	}
-
-	// one real joined column plus one placeholder, exactly as v1's targetLength
-	// arithmetic promised
-	wantColumns := []string{
-		"Instrument name", "Instrument ID", "Quantity", "ISIN", "Currency",
-		"Instrument Data.Region", "column_6",
-	}
-	if int(out.NumCols()) != len(wantColumns) {
-		t.Fatalf("expected %d columns, got %d", len(wantColumns), out.NumCols())
-	}
-	for i, want := range wantColumns {
-		if got := out.Column(i).Name(); got != want {
-			t.Errorf("column %d: expected %q, got %q", i, want, got)
-		}
-	}
-
-	// the placeholder is null in every row
-	placeholder := out.GetColumn("column_6")
-	if placeholder == nil {
-		t.Fatalf("the placeholder column is missing")
-	}
-	if placeholder.NullN() != int(out.NumRows()) {
-		t.Errorf("expected the placeholder to be null in all %d rows, got %d nulls",
-			out.NumRows(), placeholder.NullN())
 	}
 }
 
@@ -895,6 +898,7 @@ func TestLookupV2ConfigurationIsWireCompatibleWithV1(t *testing.T) {
 		TargetDatasetFilters: map[string]LookupFilter{
 			"Region": {Value: "Europe", Filter: "some filter"},
 		},
+		RejectAmbiguousMatches: true,
 	}
 	v1Config := &operator.LookupConfiguration{
 		TargetDataset: "Instrument Data",
@@ -907,6 +911,7 @@ func TestLookupV2ConfigurationIsWireCompatibleWithV1(t *testing.T) {
 		TargetDatasetFilters: map[string]operator.LookupFilter{
 			"Region": {Value: "Europe", Filter: "some filter"},
 		},
+		RejectAmbiguousMatches: true,
 	}
 
 	v2JSON, err := json.Marshal(v2Config)

@@ -1,12 +1,14 @@
 package conversion
 
 import (
+	"math"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/liminaab/filtrify/types"
 	assert2 "github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestMigrateToV2(t *testing.T) {
@@ -134,4 +136,34 @@ func TestMigrateToV2_TypeResolution(t *testing.T) {
 	assert.Equal(int64(2), ev2.NumCols())
 	assert.Equal("first", ev2.Column(0).Name())
 	assert.Equal("second", ev2.Column(1).Name())
+}
+
+func TestMigrateToV2KeepsLongPrecision(t *testing.T) {
+	values := []int64{math.MaxInt64, math.MinInt64, 1<<53 + 1, -(1<<53 + 1)}
+	v1 := &types.DataSet{}
+	for _, v := range values {
+		v1.Rows = append(v1.Rows, &types.DataRow{Columns: []*types.DataColumn{
+			{ColumnName: "Long", CellValue: &types.CellValue{DataType: types.LongType, LongValue: v}},
+			// an int widened into the long column keeps its value too
+			{ColumnName: "Mixed", CellValue: &types.CellValue{DataType: types.IntType, IntValue: math.MaxInt32}},
+		}})
+	}
+	v1.Rows[0].Columns[1].CellValue = &types.CellValue{DataType: types.LongType, LongValue: math.MaxInt64}
+
+	v2, err := MigrateToV2(v1)
+	require.NoError(t, err)
+
+	got := map[string][]int64{}
+	for _, name := range []string{"Long", "Mixed"} {
+		col := v2.GetColumn(name)
+		require.NotNil(t, col, "column %s", name)
+		require.Equal(t, arrow.INT64, col.DataType().ID(), "column %s", name)
+		for _, chunk := range col.Data().Chunks() {
+			got[name] = append(got[name], chunk.(*array.Int64).Int64Values()...)
+		}
+	}
+	assert2.Equal(t, map[string][]int64{
+		"Long":  values,
+		"Mixed": {math.MaxInt64, math.MaxInt32, math.MaxInt32, math.MaxInt32},
+	}, got)
 }
