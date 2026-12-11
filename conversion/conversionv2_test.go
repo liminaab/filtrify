@@ -1,11 +1,16 @@
 package conversion
 
 import (
+	"fmt"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/liminaab/filtrify/types"
 	assert2 "github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestBasicConversionv2(t *testing.T) {
@@ -177,4 +182,282 @@ func TestConversionUAT1(t *testing.T) {
 	col7 := ds.Column(7)
 	assert.Equal("Active From", col7.Name(), "invalid column name on conversion")
 	assert.Equal(timestampType, col7.DataType().ID(), "invalid column type on conversion. expected timestamp")
+}
+
+// v2CellString renders a v2 value the way v1 CellValue.ToString renders the same value
+func v2CellString(t *testing.T, col *arrow.Column, row int) string {
+	t.Helper()
+	for _, chunk := range col.Data().Chunks() {
+		if row >= chunk.Len() {
+			row -= chunk.Len()
+			continue
+		}
+		if chunk.IsNull(row) {
+			return ""
+		}
+		switch a := chunk.(type) {
+		case *array.Int32:
+			return strconv.FormatInt(int64(a.Value(row)), 10)
+		case *array.Int64:
+			return strconv.FormatInt(a.Value(row), 10)
+		case *array.Float64:
+			return strconv.FormatFloat(a.Value(row), 'f', -1, 64)
+		case *array.Boolean:
+			return strconv.FormatBool(a.Value(row))
+		case *array.String:
+			return a.Value(row)
+		case *array.LargeString:
+			return a.Value(row)
+		case *array.Timestamp:
+			return time.UnixMicro(int64(a.Value(row))).UTC().Format(time.RFC3339)
+		case *array.Date32:
+			return a.Value(row).ToTime().Format("2006-01-02")
+		case *array.Time64:
+			return a.Value(row).ToTime(arrow.Microsecond).Format("15:04:05")
+		default:
+			t.Fatalf("unsupported array type %T", chunk)
+		}
+	}
+	t.Fatalf("row %d is out of range", row)
+	return ""
+}
+
+// v2Rows renders every cell of ds as text, "" for null
+func v2Rows(t *testing.T, ds *types.DataSetv2) [][]string {
+	t.Helper()
+	rows := make([][]string, ds.NumRows())
+	for ri := range rows {
+		rows[ri] = make([]string, ds.NumCols())
+		for ci := range rows[ri] {
+			rows[ri][ci] = v2CellString(t, ds.Column(ci), ri)
+		}
+	}
+	return rows
+}
+
+func v2Types(ds *types.DataSetv2) []types.CellDataType {
+	got := make([]types.CellDataType, ds.NumCols())
+	for i := range got {
+		got[i] = FiltrifyType(ds.Schema().Field(i).Type)
+	}
+	return got
+}
+
+type conversionFixture struct {
+	name              string
+	data              [][]string
+	firstLineIsHeader bool
+	wantNames         []string
+	wantTypes         []types.CellDataType
+	wantRows          [][]string
+}
+
+var raggedFixtures = []conversionFixture{
+	{
+		name: "short row in the middle",
+		data: [][]string{
+			{"ID", "Name", "Date"},
+			{"1", "a", "2020-01-13"},
+			{"2"},
+			{"3", "c", "2020-01-15"},
+		},
+		firstLineIsHeader: true,
+		wantNames:         []string{"ID", "Name", "Date"},
+		wantTypes:         []types.CellDataType{types.IntType, types.StringType, types.DateType},
+		wantRows: [][]string{
+			{"1", "a", "2020-01-13"},
+			{"2", "", ""},
+			{"3", "c", "2020-01-15"},
+		},
+	},
+	{
+		name: "trailer line after typed rows",
+		data: [][]string{
+			{"Name", "Amount", "Date"},
+			{"a", "1", "2020-01-13"},
+			{"b", "2", "2020-01-14"},
+			{"TOTAL", "3"},
+		},
+		firstLineIsHeader: true,
+		wantNames:         []string{"Name", "Amount", "Date"},
+		wantTypes:         []types.CellDataType{types.StringType, types.IntType, types.DateType},
+		wantRows: [][]string{
+			{"a", "1", "2020-01-13"},
+			{"b", "2", "2020-01-14"},
+			{"TOTAL", "3", ""},
+		},
+	},
+	{
+		name: "empty row",
+		data: [][]string{
+			{"ID", "Name"},
+			{"1", "a"},
+			{},
+			{"3", "c"},
+		},
+		firstLineIsHeader: true,
+		wantNames:         []string{"ID", "Name"},
+		wantTypes:         []types.CellDataType{types.IntType, types.StringType},
+		wantRows: [][]string{
+			{"1", "a"},
+			{"", ""},
+			{"3", "c"},
+		},
+	},
+	{
+		name: "row longer than the header",
+		data: [][]string{
+			{"ID", "Name"},
+			{"1", "a", "extra", "cells"},
+			{"2", "b"},
+		},
+		firstLineIsHeader: true,
+		wantNames:         []string{"ID", "Name"},
+		wantTypes:         []types.CellDataType{types.IntType, types.StringType},
+		wantRows: [][]string{
+			{"1", "a"},
+			{"2", "b"},
+		},
+	},
+	{
+		name: "short row without header",
+		data: [][]string{
+			{"1", "a", "2020-01-13"},
+			{"2"},
+			{"3", "c", "2020-01-15"},
+		},
+		wantNames: []string{"Column0", "Column1", "Column2"},
+		wantTypes: []types.CellDataType{types.IntType, types.StringType, types.DateType},
+		wantRows: [][]string{
+			{"1", "a", "2020-01-13"},
+			{"2", "", ""},
+			{"3", "c", "2020-01-15"},
+		},
+	},
+	{
+		name: "empty row without header",
+		data: [][]string{
+			{"1", "a"},
+			{},
+		},
+		wantNames: []string{"Column0", "Column1"},
+		wantTypes: []types.CellDataType{types.IntType, types.StringType},
+		wantRows: [][]string{
+			{"1", "a"},
+			{"", ""},
+		},
+	},
+	{
+		name: "row longer than the first row without header",
+		data: [][]string{
+			{"1", "a"},
+			{"2", "b", "extra"},
+		},
+		wantNames: []string{"Column0", "Column1"},
+		wantTypes: []types.CellDataType{types.IntType, types.StringType},
+		wantRows: [][]string{
+			{"1", "a"},
+			{"2", "b"},
+		},
+	},
+}
+
+var duplicateHeaderFixture = conversionFixture{
+	name: "duplicate header names",
+	data: [][]string{
+		{"Amount", "Name", "Amount"},
+		{"1", "a", "2020-01-13"},
+		{"2", "b", "2020-01-14"},
+	},
+	firstLineIsHeader: true,
+	wantNames:         []string{"Amount", "Name", "Amount"},
+	wantTypes:         []types.CellDataType{types.IntType, types.StringType, types.DateType},
+	wantRows: [][]string{
+		{"1", "a", "2020-01-13"},
+		{"2", "b", "2020-01-14"},
+	},
+}
+
+func assertConversion(t *testing.T, tc conversionFixture) {
+	t.Helper()
+	ds, err := ConvertToTypedDatav2(tc.data, tc.firstLineIsHeader, true, nil, true)
+	require.NoError(t, err)
+
+	gotNames := make([]string, ds.NumCols())
+	for i := range gotNames {
+		gotNames[i] = ds.Schema().Field(i).Name
+	}
+	assert2.Equal(t, tc.wantNames, gotNames, "column names")
+	assert2.Equal(t, tc.wantTypes, v2Types(ds), "column types")
+	assert2.Equal(t, tc.wantRows, v2Rows(t, ds), "values")
+}
+
+func TestConvertToTypedDatav2RaggedRows(t *testing.T) {
+	for _, tc := range raggedFixtures {
+		t.Run(tc.name, func(t *testing.T) {
+			assertConversion(t, tc)
+		})
+	}
+}
+
+func TestConvertToTypedDatav2DuplicateHeaders(t *testing.T) {
+	assertConversion(t, duplicateHeaderFixture)
+}
+
+// TestConvertToTypedDatav2MatchesV1 checks that v2 estimates the same type per column and parses the
+// same value per cell as v1, column by column index
+func TestConvertToTypedDatav2MatchesV1(t *testing.T) {
+	cases := map[string][][]string{
+		"sampleData":       sampleData,
+		"sampleDateTable":  sampleDateTable,
+		"sampleDateTable2": sampleDateTable2,
+		"mixed types": {
+			{"Name", "Quantity", "Price", "Active", "Traded", "Time", "Settled"},
+			{"ERIC", "175000", "12.5", "true", "2020-01-01 12:00:00", "12:20:04", "2020-01-15"},
+			{"AMZN", "", "", "false", "2020-03-01 12:00:00", "", "2020-03-03"},
+			{"T 0", "9000000000", "-3.25", "", "2020-11-22 12:00:00", "16:45:04", ""},
+		},
+	}
+	for _, tc := range raggedFixtures {
+		cases[tc.name] = tc.data
+	}
+	cases[duplicateHeaderFixture.name] = duplicateHeaderFixture.data
+
+	for name, data := range cases {
+		for _, firstLineIsHeader := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/header=%t", name, firstLineIsHeader), func(t *testing.T) {
+				v1, err := ConvertToTypedData(data, firstLineIsHeader, true, nil, true)
+				require.NoError(t, err)
+				v2, err := ConvertToTypedDatav2(data, firstLineIsHeader, true, nil, true)
+				require.NoError(t, err)
+				require.Equal(t, int64(len(v1.Rows)), v2.NumRows(), "row count")
+
+				wantTypes := make([]types.CellDataType, v2.NumCols())
+				for i := range wantTypes {
+					wantTypes[i] = types.NilType
+				}
+				wantRows := make([][]string, len(v1.Rows))
+				for ri, row := range v1.Rows {
+					require.Len(t, row.Columns, int(v2.NumCols()), "column count of row %d", ri)
+					wantRows[ri] = make([]string, len(row.Columns))
+					for ci, col := range row.Columns {
+						wantRows[ri][ci] = col.CellValue.ToString()
+						if col.CellValue.DataType != types.NilType {
+							wantTypes[ci] = col.CellValue.DataType
+						}
+					}
+				}
+
+				gotTypes := v2Types(v2)
+				for ci := range gotTypes {
+					// a column v1 leaves without any value has no type of its own in v1
+					if wantTypes[ci] == types.NilType {
+						gotTypes[ci] = types.NilType
+					}
+				}
+				assert2.Equal(t, wantTypes, gotTypes, "column types")
+				assert2.Equal(t, wantRows, v2Rows(t, v2), "values")
+			})
+		}
+	}
 }

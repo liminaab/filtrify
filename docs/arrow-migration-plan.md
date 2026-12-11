@@ -463,8 +463,13 @@ The data services build the v2 set and then call `ds.WithRowKeys(keys)`.
 ## Phase 5 — Backlog (other audit findings, not yet scheduled)
 
 Conversion / infrastructure:
-- [ ] `conversion/conversionv2.go:436` — `row[ci]` with no length check; short
-      CSV rows panic (v1 guards with `len(row) > ci`).
+- [x] `conversion/conversionv2.go:436` — `row[ci]` with no length check; short
+      CSV rows panic (v1 guards with `len(row) > ci`). Fixed: a missing cell is
+      a null. Also fixed: duplicate header names shared one column type (the
+      type was looked up by name), so each column now takes its own type by
+      index; and the day-bigger-than-12 loop of `checkIfTimestamp` (shared with
+      v1) indexed short rows unguarded. Differential test against v1:
+      `TestConvertToTypedDatav2MatchesV1`.
 - [ ] `operatorv2/duckdb.go:584` — `int32(v)` with no overflow check; return an
       error or fall back to Int64 when the value doesn't fit.
 - [ ] `conversion/conversionv2.go:345` — `MigrateToV2` routes LongType through
@@ -509,6 +514,8 @@ Hygiene:
 ## Log
 
 Record decisions and finished work here (date — what — where).
+
+- 2026-12-11 — ConvertToTypedDatav2: short rows give nulls, duplicate header names keep their own types (by index); checkIfTimestamp no longer panics on short rows (v1 too). conversion/conversionv2_test.go.
 
 - 2026-12-11 — NewColumn group-by groups ordered by first row; `rowid` user column no longer breaks table order (explicit position column in every DuckDB query).
 

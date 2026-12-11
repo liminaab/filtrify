@@ -395,7 +395,6 @@ func ConvertToTypedDatav2(rawData [][]string, firstLineIsHeader bool, convertDat
 	}
 
 	cellTypes := make([]types.CellParsingInfo, len(headers))
-	typedHeaders := make(map[string]*types.Header)
 	for i := range headers {
 		shouldConvert := convertDataTypes
 		if shouldConvert && conversionMap != nil {
@@ -417,18 +416,15 @@ func ConvertToTypedDatav2(rawData [][]string, firstLineIsHeader bool, convertDat
 				Info:     nil,
 			}
 		}
-		typedHeaders[headers[i]] = &types.Header{
-			ColumnName: headers[i],
-			DataType:   cellTypes[i].DataType,
-		}
 	}
 
+	// each column takes its own estimated type by index: header names can repeat, and the
+	// duplicates keep their own types
 	fields := make([]arrow.Field, len(headers))
 	for i := range headers {
-		typedHeader := typedHeaders[headers[i]]
 		fields[i] = arrow.Field{
-			Name:     typedHeader.ColumnName,
-			Type:     ArrowType(typedHeader.DataType),
+			Name:     headers[i],
+			Type:     ArrowType(cellTypes[i].DataType),
 			Nullable: true,
 		}
 	}
@@ -439,16 +435,15 @@ func ConvertToTypedDatav2(rawData [][]string, firstLineIsHeader bool, convertDat
 	rowBuilder.Reserve(len(data))
 
 	for _, row := range data {
-		for ci, _ := range fields {
+		for ci := range fields {
 			arrayBuilder := rowBuilder.Field(ci)
-			theField := fields[ci]
-			typedHeader, ok := typedHeaders[theField.Name]
-			if !ok {
-				return nil, errors.New("could not find field " + theField.Name)
+			// a row shorter than the header (a ragged CSV line, a trailer line) has no value for
+			// the remaining columns, as in v1
+			if ci >= len(row) {
+				arrayBuilder.AppendNull()
+				continue
 			}
-			cellType := cellTypes[ci]
-			err := appendData(arrayBuilder, row[ci], typedHeader.DataType, cellType.Info)
-			if err != nil {
+			if err := appendData(arrayBuilder, row[ci], cellTypes[ci].DataType, cellTypes[ci].Info); err != nil {
 				return nil, err
 			}
 		}
