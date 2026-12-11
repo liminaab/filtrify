@@ -40,10 +40,21 @@ import (
 //     and bools and silently drops everything else, so CONCAT(`name`, `Active
 //     From`) returns the name alone and the timestamp vanishes. Here every
 //     argument is rendered as text, so the value appears.
-//   - sumx over a group with nothing to add up. v1's accumulator starts at zero
-//     and reports 0; SQL's sum() is NULL, which keeps "nothing to add up"
-//     distinct from "adds up to zero". Same choice, and for the same reason, as
-//     the group-by operator and TestDuckNullHandling.
+//   - A float divided by zero with `/`. v1 answers ±Inf, v2 a null - see
+//     newColumnv2Macros.
+//   - A new column named after an existing one through a lower-case alias or
+//     an unaliased statement (`n` + 1 as `n`). v1 only checks for an
+//     upper-case " AS `", lets these through and overwrites the old column's
+//     values in its result; v2 refuses them like `n` + 1 AS `n`.
+//   - An ordering comparison between an arithmetic expression and a value over
+//     a null (`n` + 1 > 0): qlbridge answers false, here it is a null.
+//     Equality and ordering comparisons between a column and a value do match.
+//   - AND / OR over a text or number column, or AND over two null booleans.
+//     qlbridge's evaluator answers null for those; here the operand is read
+//     the way an IFEL condition is (duckTruthy), so `b` && `name` is `b`.
+//   - tostring over a timestamp. v1 renders the time as its Unix milliseconds
+//     in Go's %g float form ("1.6095456e+12"); here it is the timestamp's text,
+//     the same form CONCAT and the result column use.
 //
 // Two further differences are not choices but consequences of the engine:
 //
@@ -52,11 +63,18 @@ import (
 //     every row by hand, because qlbridge's driver cannot select a float64.
 //     DuckDB selects one fine, so `SELECT 3.5 AS c` just works and the
 //     workaround has nothing to do. It is not reproduced.
-//   - A statement may also name a function neither lmnqlbridge nor this file
-//     knows, which in v1 resolved against qlbridge's own builtins and here
-//     resolves against DuckDB's. The two sets overlap but are not the same, so a
-//     statement built on a qlbridge builtin outside the lmnqlbridge vocabulary
-//     is the one shape of statement that is not carried over.
+//   - A statement may also name one of qlbridge's own builtins. The general
+//     purpose ones are reproduced (see the qlbridge builtins section of
+//     newColumnMacroBodies): tolower, string.lowercase/uppercase/titlecase,
+//     strip, tostring, toint, tonumber, tobool, len, hasprefix, hassuffix,
+//     contains, string.index, string.substr, join, oneof, any, exists, sqrt,
+//     yy, mm, yymm, monthofyear, dayofweek, hourofday, strftime, extract,
+//     seconds, eq/ne/gt/ge/lt/le, hash.md5/sha1/sha256 and
+//     encoding.b64encode/b64decode; pow, now, not, cast and uuid are DuckDB's
+//     own and agree. The rest - the url/email/useragent family, the map and
+//     json ones, hourofweek, todatein, totimestamp, unixtrunc - fail as an
+//     unknown function, as does count/avg/sum, which v1 cannot run either (it
+//     returns no rows).
 type NewColumnOperatorv2 struct {
 }
 
@@ -77,16 +95,9 @@ func (t *NewColumnOperatorv2) Transform(dataset *types.DataSetv2, config string,
 
 	headers, columnTypeMap := schemaHeadersAndTypeMap(dataset)
 
-	// let's check what is the name of the final result column
-	// we need to make sure it doesn't exist in our dataset
-	// if it does we need to return error
-	selectedColName := findSelectedColumnName(typedConfig)
-	if selectedColName != nil {
-		for _, h := range headers {
-			if strings.EqualFold(h, *selectedColName) {
-				return nil, errors.New("column already exists")
-			}
-		}
+	typedConfig, err = nameNewColumn(typedConfig, headers)
+	if err != nil {
+		return nil, err
 	}
 
 	query, err := t.buildQuery(typedConfig, headers, columnTypeMap)
@@ -102,6 +113,29 @@ func (t *NewColumnOperatorv2) Transform(dataset *types.DataSetv2, config string,
 		extraMacros:     newColumnv2Macros,
 		skipTranslation: true,
 	})
+}
+
+// nameNewColumn gives a statement without an alias the name v1's engine would
+// give it, so the column is called what v1 calls it rather than after the
+// expression DuckDB runs, and fails when the name is one of existing's. A
+// group-by statement can select several columns and is left to name its own.
+func nameNewColumn(config *NewColumnConfiguration, existing []string) (*NewColumnConfiguration, error) {
+	if config.GroupBy == "" && findSelectedColumnName(config) == nil {
+		if name := qlbridgeColumnName(config.Statement); name != "" && !strings.Contains(name, "`") {
+			named := *config
+			named.Statement = config.Statement + " AS `" + name + "`"
+			config = &named
+		}
+	}
+
+	if selectedColName := findSelectedColumnName(config); selectedColName != nil {
+		for _, h := range existing {
+			if strings.EqualFold(h, *selectedColName) {
+				return nil, errors.New("column already exists")
+			}
+		}
+	}
+	return config, nil
 }
 
 // buildQuery writes the whole operation as one DuckDB query. The three shapes it

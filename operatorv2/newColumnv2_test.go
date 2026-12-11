@@ -488,17 +488,6 @@ func TestNewColumnV2Corrections(t *testing.T) {
 		})
 	})
 
-	// sumx over a group with nothing to add up: v1's accumulator starts at zero
-	// and cannot tell that apart from a column that really sums to zero.
-	t.Run("sumx over an all-null column", func(t *testing.T) {
-		data := [][]string{
-			{"name", "qty"},
-			{"a", ""},
-			{"b", ""},
-		}
-		assertNewColumnValue(t, data, "SUMX(`qty`) AS `c`", "c", "<null>")
-		assertV1Value(t, data, "SUMX(`qty`) AS `c`", "c", "0")
-	})
 }
 
 // assertNewColumnValue runs v2 and checks that every row's named column holds

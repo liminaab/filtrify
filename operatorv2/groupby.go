@@ -70,10 +70,6 @@ type GroupByConfiguration struct {
 //     as 0. These stay DuckDB's min()/max(), following what
 //     duckdb_test.go's TestDuckMinColIsCorrect already pins for the aggregate
 //     path.
-//   - An all-null group under a summing aggregate. v1's accumulator starts at
-//     zero and reports 0 for a group with nothing to add up; SQL's sum() is NULL,
-//     which keeps "nothing to add up" distinct from "adds up to zero". Same
-//     choice, and for the same reason, as TestDuckNullHandling.
 //   - An empty select list with more than one group-by column. v1 writes the
 //     separating comma before each lmnagg only when the select list is non-empty
 //     (aggregate.go), so an empty one runs the group-by columns together into
@@ -457,9 +453,12 @@ func rewriteGroupByAgg(expr string, sel *AggregateSelect, alias string, ridCol s
 		return fmt.Sprintf("first(%s ORDER BY ( %s IS NULL ), %s) AS %s", arg, arg, rid, out)
 	case "last":
 		return fmt.Sprintf("last(%s ORDER BY %s) AS %s", arg, rid, out)
+	case "sumx":
+		// COALESCE is v1's zero seed: a group with nothing to add up sums to 0.
+		return fmt.Sprintf("COALESCE(sum(%s), 0) AS %s", arg, out)
 	case "average":
 		// count(*) rather than count(arg): v1 divides by every row in the group.
-		return fmt.Sprintf("( sum(%s) / count(*) ) AS %s", arg, out)
+		return fmt.Sprintf("( COALESCE(sum(%s), 0) / count(*) ) AS %s", arg, out)
 	case "median":
 		return fmt.Sprintf("%s AS %s", groupByMedianExpr(arg, columnTypeMap[sel.Columns[0]]), out)
 	case "mincol", "maxcol":

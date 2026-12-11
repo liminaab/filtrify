@@ -110,77 +110,71 @@ type for Aggregate).
   `COALESCE(x, 0)`).
 - **GroupBy numeric method on a text column**: v2 GroupBy errors; v1 returns 0
   (and v2 Aggregate now returns 0, as v1). Make GroupBy match?
+- **Remaining NewColumn differences** listed at the end of Phase 2 — confirm
+  they are acceptable.
 - Big-data tests (`TestBigData*`) were skipped: the external fixture could not
   be downloaded in this environment. Run `make testbigdata` where it can.
 
-## Phase 2 — NewColumn issues
+## Phase 2 — NewColumn issues ✅ (2026-12-11)
 
-All in `operatorv2/newColumnv2_sql.go` unless noted. Each fix gets a
-v1-vs-v2 differential test case.
+Pinned by `operatorv2/newColumnv2_compat_test.go` (~150 statements, v1 vs v2,
+values **and** result-column type) on top of the existing parity sweep.
 
-- [ ] **2.1 Function names rewritten inside quoted column names** (highest
-      priority — breaks real configs like `` `First (EUR)` ``,
-      `` `Date (Settle)` ``). `rewriteNewColumnFuncNames` (:506) and
-      `replaceFuncCall` (:578) scan text that still contains identifiers.
-      Fix: in `extractSQLLiterals`, replace quoted identifiers with placeholders
-      too (e.g. `\x00I<n>\x00`, restored as double-quoted identifiers at the
-      end), and extend `duckIdentPattern` to match the placeholder so the
-      CONTAINS / `= NULL` / lmnagg regexes still anchor on columns. Things that
-      read the column *name* (`rewriteLmnAgg`, median's type lookup) must
-      resolve the placeholder back to the name.
-- [ ] **2.2 One bad value fails the whole step.** v1 gives NULL for that row.
-      Use `try_cast` instead of `CAST` in the value-reading macros: plus, minus,
-      multiply, divide, abs, round, floorx, minx, maxx, todate, totime, left,
-      right, split, date, time, datetimeutc. For `make_date` / `make_time` /
-      `make_timestamp` with out-of-range parts (`DATE(2020,13,1)`), wrap in
-      DuckDB's `try(...)` (verify it exists in the bundled DuckDB version;
-      otherwise guard the ranges with CASE).
-- [ ] **2.3 Integer `/`.** v1 does integer division for int/int (`7/2` = 3,
-      `-7/2` = -3, truncation). Try `SET integer_division = true` in
-      `newColumnv2Macros` (next to `SET TimeZone`); `divide()` casts to DOUBLE
-      so it is unaffected. Verify DuckDB truncates (not floors) negatives; if it
-      floors, rewrite int/int `/` at translation time instead.
-- [ ] **2.4 IFEL on a non-boolean condition.** Replace
-      `CAST(c AS BOOLEAN)` with the existing `lmnfn_truthy(c)` macro, which
-      already implements v1's "anything non-nil and non-false is true".
-      Confirm against v1 for `''`, `0`, `'0'`, `'false'`.
-- [ ] **2.5 `abs` of an int returns DOUBLE.** Make it type-directed at
-      translation time like median: bare int/long column → `abs(x)`, otherwise
-      `abs(try_cast(x AS DOUBLE))`.
-- [ ] **2.6 `x && null`.** Audit says v1 → null, v2 → false, while
-      `rewriteBoolOperands`' comment says v1 treats a null *column* operand as
-      false. Pin v1's exact truth table (null on left, right, literal NULL vs
-      null column) with a differential test first, then adjust
-      `rewriteBoolOperands`.
-- [ ] **2.7 Double-quoted strings.** qlbridge treats `"..."` as a string literal
-      (`CONCAT(`a`,"_",`b`)`). In `translateNewColumnStatement` only (user
-      text — the operator's own select list is quoted separately via
-      `quotedNewColumnList`), treat `"..."` as a literal: add a mode flag to
-      `extractSQLLiterals` that converts `"x"` → `'x'` (escaping `'`).
-      Filter/GroupBy keep the current behaviour.
-- [ ] **2.8 Missing qlbridge builtins** — add macros to
-      `newColumnMacroBodies`: `tolower` → `lower`, `toupper` → `upper`,
-      `toint` → `try_cast(... AS BIGINT)`, `tostring` → `lmnfn_text`,
-      `len` → byte length (same body as `length`). Grep saved configs /
-      the consuming app for other qlbridge builtins in use before deciding the
-      final list.
-- [ ] **2.9 Lowercase `as`.** Output-name detection only matches `` AS ` ``
-      (both versions). Make `findSelectedColumnName` / `getSelectedStatement`
-      (`newColumn_helpers.go`) case-insensitive so the duplicate-name check runs.
-- [ ] **2.10 Batching consecutive NewColumn steps** (performance). In
-      `Transformv2`, collect consecutive NewColumn steps (like v1's
-      `CollectNewColumnBatch`) and run them in one DuckDB query: each step's
-      statement can reference columns created by earlier steps, so chain them as
-      CTEs (`WITH s1 AS (SELECT *, <stmt1> FROM ext), s2 AS (SELECT *, <stmt2>
-      FROM s1) ...`). Aggregate / group-by statements end the batch. Needs
-      `buildQuery` to take the source relation name instead of hard-coding
-      `defaultTableName`. Test: result equality with unbatched execution + a
-      counter proving one DuckDB instance per batch.
-- [ ] **Tests** for every item above, plus mixed aggregate/row expression
-      (`DIVIDE(`q`, SUMX(`q`))`) — currently fails in both; decide whether to
-      support (scalar subquery for the agg part) or reject with a clear error.
+- [x] **2.1 Column names that read like calls** (`First (EUR)`,
+      `Date (Settle)`, `left (cm)`): after literal extraction every quoted
+      identifier becomes a placeholder (`"\x00I<n>\x00"`) for the duration of
+      the rewrites (`hideIdentifiers` / `restoreIdentifiers`); type lookups go
+      through placeholder entries in the type map.
+- [x] **2.2 Unreadable value → null, not a failed step.** Arithmetic functions
+      (plus/minus/multiply/divide/abs/round/floorx/minx/maxx) read **numbers
+      only** via `lmnfn_num` — v1 does not parse text, `PLUS('0', 1)` is null;
+      todate/totime/left/right/split use `try_cast`; date/time/datetimeutc are
+      wrapped in `try()`. `TIME()` reads non-numbers/nulls as 0 (v1);
+      `DATETIMEUTC` normalises out-of-range parts like Go's `time.Date`;
+      `MINX`/`MAXX` return null if either side is null (DuckDB's least/greatest
+      skip nulls).
+- [x] **2.3 Integer `/`**: `SET integer_division = true` for NewColumn queries
+      (truncates toward zero like Go). `weighted_average` uses `divide()` so it
+      keeps v1's ±Inf for zero total weight; NaN results become null
+      (`lmnfn_result`).
+- [x] **2.4 IFEL**: else-branch only for null or boolean false (v1); `0`, `'0'`,
+      `''`, `'false'` take the then-branch.
+- [x] **2.5 ABS** over an int column stays int (`rewriteAbs` → `lmnfn_abs_int`).
+- [x] **2.6 Booleans/comparisons**: `=` / `!=` between simple operands get
+      qlbridge's null semantics (`IS NOT DISTINCT FROM`, `!=` null → true) via
+      `rewriteNullSafeEquality`. Documented remaining differences (pinned in
+      `TestNewColumnV2CompatCorrections`): AND/OR directly over a text/number
+      column or over two null booleans (v1 null), `` `n` + 1 > 0 `` over null
+      (v1 false, v2 null).
+- [x] **2.7 Double-quoted strings** are string literals in NewColumn
+      (`doubleQuotedToLiterals`).
+- [x] **2.8 qlbridge builtins**: tolower, string.lowercase/uppercase/titlecase,
+      strip/string.strip, tostring, toint, tonumber, tobool, len, hasprefix,
+      hassuffix, contains, string.index, string.substr, join, oneof, any,
+      exists, sqrt, yy, mm, yymm, monthofyear, dayofweek, hourofday, strftime,
+      extract, seconds, eq/ne/gt/ge/lt/le, hash.md5/sha1/sha256,
+      encoding.b64encode/b64decode — each verified against v1. Not supported
+      (fail as unknown function): url/email/useragent family, map/json ones,
+      hourofweek, todatein, totimestamp, unixtrunc; count/avg/sum (broken in v1
+      too).
+- [x] **2.9 Aliases**: ` as ` / ` As ` recognised (was upper-case only, so
+      `SUMX(x) as t` came out as `__nc_agg`). Unaliased statements get v1's
+      qlbridge-derived name (`SUMX(\`n\`)` → `sumx_n`, via `rel.ParseSql`)
+      instead of `lmnfn_result(...)`. A name clashing with an existing column
+      now errors in every spelling (v1 silently overwrote). `hasAggCall` ignores
+      quoted parts, so a column named `sumx(n)` is not an aggregate.
+- [ ] **2.10 Batching**: removed (user decision, 2026-12-11) — `Transformv2`
+      runs every NewColumn step on its own.
+- [x] Also aligned with v1 (directive "v1 compatible"): sumx/average with
+      nothing to add up = 0 in NewColumn **and GroupBy** (was null);
+      `median_int` overflow fixed in NewColumn.
+- [x] Mixed aggregate/row statement (`DIVIDE(\`q\`, SUMX(\`q\`))`): fails in
+      both — left as is.
 
----
+Remaining documented NewColumn differences (all where v1's output is lossy or
+meaningless): float `/ 0` → null (v1 ±Inf; telling it from int/0 needs an
+operand parser), tostring(timestamp) → timestamp text (v1 `%g` epoch-ms),
+concat over a timestamp keeps it (v1 drops it), mincol/maxcol (see Decisions).
 
 ## Phase 3 — Memory ownership
 
@@ -319,4 +313,5 @@ Record decisions and finished work here (date — what — where).
 
 - 2026-12-11 — Plan written from the v1/v2 operator audit. Objectify dropped from v2 scope.
 - 2026-12-11 — User decision: operators must stay v1 compatible (results, types, config).
+- 2026-12-11 — Phase 2 done: NewColumn v1 compatibility (identifiers, null-on-bad-value, integer division, IFEL, "strings", qlbridge builtins, aliases/naming). Batching removed by user. GroupBy sumx/average of all-null now 0 like v1.
 - 2026-12-11 — Phase 1 done: Filter and Aggregate on DuckDB, differential tests vs v1, qlbridge path test-only. Open: mincol/maxcol, GroupBy-on-text.

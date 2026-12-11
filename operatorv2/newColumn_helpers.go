@@ -3,9 +3,11 @@ package operatorv2
 import (
 	"encoding/json"
 	"errors"
+	"regexp"
 	"strings"
 
 	"github.com/araddon/qlbridge/expr"
+	"github.com/araddon/qlbridge/rel"
 	"github.com/liminaab/filtrify/lmnqlbridge"
 )
 
@@ -18,27 +20,48 @@ type NewColumnConfiguration struct {
 	GroupBy   string `json:"groupby"`
 }
 
+// selectedAliasRe matches the alias a statement ends with - ` AS `name“, in
+// any case, as qlbridge accepts it.
+var selectedAliasRe = regexp.MustCompile("(?is)^(.*?)\\s+AS\\s+`([^`]*)`\\s*$")
+
 func findSelectedColumnName(config *NewColumnConfiguration) *string {
-	index := strings.LastIndex(config.Statement, " AS `")
-	if index < 0 {
+	m := selectedAliasRe.FindStringSubmatch(config.Statement)
+	if m == nil {
 		return nil
 	}
-	subText := config.Statement[index+4:]
-	selectedColumnName := strings.ReplaceAll(subText, "`", "")
-	return &selectedColumnName
+	return &m[2]
 }
 
 func getSelectedStatement(config *NewColumnConfiguration) *string {
-	index := strings.LastIndex(config.Statement, " AS `")
-	if index < 0 {
+	m := selectedAliasRe.FindStringSubmatch(config.Statement)
+	if m == nil {
 		return nil
 	}
-	selectedStatement := config.Statement[:index]
-	return &selectedStatement
+	return &m[1]
 }
 
+// qlbridgeColumnName is the name qlbridge gives a select expression that has no
+// alias, which is what v1 names the column: the first column it reads for an
+// operator (`a` + 1 is "a"), the function and its first column for a call
+// (SUMX(`a`) is "sumx_a"). It is "" when qlbridge cannot name it.
+func qlbridgeColumnName(statement string) string {
+	parsed, err := rel.ParseSql("SELECT " + statement + " FROM " + defaultTableName)
+	if err != nil {
+		return ""
+	}
+	sel, ok := parsed.(*rel.SqlSelect)
+	if !ok || len(sel.Columns) != 1 {
+		return ""
+	}
+	return sel.Columns[0].As
+}
+
+// quotedPartsRe matches a backtick identifier or a quoted string, which
+// hasAggCall must not read: a column called `sumx(qty)` is not a call.
+var quotedPartsRe = regexp.MustCompile("`[^`]*`|'(?:[^']|'')*'|\"[^\"]*\"")
+
 func hasAggCall(statement string) bool {
-	statement = strings.ToLower(statement)
+	statement = strings.ToLower(quotedPartsRe.ReplaceAllString(statement, "x"))
 	allOps := lmnqlbridge.GetOperators()
 	for key, op := range allOps {
 		aggfn, hasAggFlag := op.(expr.AggFunc)

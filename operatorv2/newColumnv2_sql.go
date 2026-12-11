@@ -5,6 +5,7 @@ package operatorv2
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/liminaab/filtrify/types"
@@ -73,6 +74,13 @@ const duckValueText = `CREATE MACRO ` + newColumnFuncPrefix + `text(x) AS CASE
 		THEN CAST(CAST(x AS HUGEINT) AS VARCHAR)
 	ELSE CAST(x AS VARCHAR) END`
 
+// duckAsTimestamp reads a value the way qlbridge's time builtins do (yy, mm,
+// dayofweek, strftime, ...): a temporal value as itself, anything else as its
+// text form parsed as a date, which fails to a null.
+const duckAsTimestamp = `CREATE MACRO ` + newColumnFuncPrefix + `as_ts(x) AS CASE
+	WHEN typeof(x) IN ('TIMESTAMP', 'TIMESTAMP WITH TIME ZONE', 'DATE') THEN try_cast(x AS TIMESTAMP)
+	ELSE try_cast(CAST(x AS VARCHAR) AS TIMESTAMP) END`
+
 // duckTruthy reproduces qlbridge's getArgBooleanValue, which is how v1 reads a
 // non-boolean as a condition: a null is false, text is true when non-empty, a
 // number when non-zero, and anything else - a timestamp, a date - is true. SQL
@@ -95,11 +103,23 @@ const duckTruthy = `CREATE MACRO ` + newColumnFuncPrefix + `truthy(x) AS CASE
 // rest of the library means by an empty text value. DuckDB keeps the empty
 // string, so it is mapped here.
 //
+// A NaN - 0.0 / 0, a weighted average over weights that sum to zero with
+// nothing to weigh - is a null too: v1 stores a NaN float as no value.
+//
 // The typeof() guard is what keeps this from touching a non-text result: only a
 // VARCHAR can be the empty string, and a numeric 0 must stay 0.
 const duckEmptyToNull = `CREATE MACRO ` + newColumnFuncPrefix + `result(x) AS CASE
 	WHEN typeof(x) = 'VARCHAR' AND CAST(x AS VARCHAR) = '' THEN NULL
+	WHEN typeof(x) IN ('DOUBLE', 'FLOAT') AND isnan(try_cast(x AS DOUBLE)) THEN NULL
 	ELSE x END`
+
+// duckNumber reads a value the way v1's arithmetic functions do: a number as
+// itself and anything else - text that happens to hold digits included - as no
+// value. lmnqlbridge's PLUS, ROUND, MINX and the rest only accept a numeric
+// qlbridge value, so PLUS('3', 1) is a null there.
+const duckNumber = `CREATE MACRO ` + newColumnFuncPrefix + `num(x) AS CASE
+	WHEN typeof(x) IN ('TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT', 'HUGEINT', 'UTINYINT', 'USMALLINT', 'UINTEGER', 'UBIGINT', 'FLOAT', 'DOUBLE')
+		OR typeof(x) LIKE 'DECIMAL%' THEN try_cast(x AS DOUBLE) END`
 
 // newColumnv2Macros teaches DuckDB the lmnqlbridge function vocabulary, one
 // macro per function, measured against the Go implementation in
@@ -108,8 +128,22 @@ const duckEmptyToNull = `CREATE MACRO ` + newColumnFuncPrefix + `result(x) AS CA
 // plusdays casts a TIMESTAMP WITH TIME ZONE through TIMESTAMP, which is only the
 // identity it is meant to be because executeSQLQueryDuckWith pins the session
 // timezone to UTC.
+//
+// The SET makes DuckDB's division v1's. qlbridge divides two integers as
+// integers, truncating toward zero (7 / 2 is 3, -7 / 2 is -3), which is what
+// integer_division turns `/` into for integer operands; an integer division by
+// zero is a null in both. A float on either side still divides as floats.
+//
+// The one place the two still differ is a float divided by zero: qlbridge
+// answers ±Inf, and with integer_division on DuckDB's `/` answers a null for
+// every zero divisor. Telling the two apart would mean parsing the operands of
+// every `/` in the statement; a null is the answer v1 gives for 0 / 0 and for an
+// integer divisor of zero, and unlike ±Inf it survives a JSON export.
 var newColumnv2Macros = append([]string{
+	`SET integer_division = true`,
 	duckValueText,
+	duckNumber,
+	duckAsTimestamp,
 	duckTruthy,
 	duckEmptyToNull,
 }, buildNewColumnMacros()...)
@@ -119,29 +153,36 @@ var newColumnv2Macros = append([]string{
 // obvious spelling would not.
 var newColumnMacroBodies = map[string]string{
 	// --- arithmetic ------------------------------------------------------
+	// v1 answers a null for a row whose value a function cannot read
+	// (PLUS(`name`, 1), TODATE('abc'), LEFT(`s`, 'x')), where a plain CAST fails
+	// the whole statement. The arithmetic functions read only numbers (see
+	// duckNumber); the rest go through try_cast.
+	//
 	// v1's PLUS/MINUS/MULTIPLY/DIVIDE all compute in float64 and return a
 	// NumberValue whatever they are given, so PLUS(3, 5) is 8.0 rather than the
 	// integer 8 DuckDB's + would produce. Hence the casts.
-	"plus(a, b)":     `CAST(a AS DOUBLE) + CAST(b AS DOUBLE)`,
-	"minus(a, b)":    `CAST(a AS DOUBLE) - CAST(b AS DOUBLE)`,
-	"multiply(a, b)": `CAST(a AS DOUBLE) * CAST(b AS DOUBLE)`,
-	// v1 returns nil for a zero divisor rather than an error or an infinity,
-	// which DuckDB's / would give (1/0 is +Inf there).
-	"divide(a, b)": `CASE WHEN CAST(b AS DOUBLE) = 0 THEN NULL
-		ELSE CAST(a AS DOUBLE) / CAST(b AS DOUBLE) END`,
-	// v1's ABS returns an int for an int and a float for a float; both are
-	// stored in the same arrow column, so the float form covers it.
-	"abs(x)": `abs(CAST(x AS DOUBLE))`,
+	"plus(a, b)":     newColumnFuncPrefix + `num(a) + ` + newColumnFuncPrefix + `num(b)`,
+	"minus(a, b)":    newColumnFuncPrefix + `num(a) - ` + newColumnFuncPrefix + `num(b)`,
+	"multiply(a, b)": newColumnFuncPrefix + `num(a) * ` + newColumnFuncPrefix + `num(b)`,
+	// v1 returns nil for a zero divisor rather than an error or an infinity.
+	"divide(a, b)": `CASE WHEN ` + newColumnFuncPrefix + `num(b) = 0 THEN NULL
+		ELSE ` + newColumnFuncPrefix + `num(a) / ` + newColumnFuncPrefix + `num(b) END`,
+	// v1's ABS returns an int for an int and a float otherwise. This is the
+	// float form; rewriteAbs points a call over an integer column at abs_int.
+	"abs(x)":     `abs(` + newColumnFuncPrefix + `num(x))`,
+	"abs_int(x)": `abs(x)`,
 	// round and floorx take a digit count, which v1 applies as
 	// math.Round(x*10^n)/10^n. DuckDB's round(x, n) is the same thing; floor has
 	// no two-argument form, so it is written out.
-	"round(x, n)":  `round(CAST(x AS DOUBLE), CAST(n AS INTEGER))`,
-	"floorx(x, u)": `floor(CAST(x AS DOUBLE) * pow(10, CAST(u AS DOUBLE))) / pow(10, CAST(u AS DOUBLE))`,
-	// minx/maxx are the two-argument forms. least/greatest return NULL if either
-	// argument is NULL, which is also what v1 does (a non-numeric argument makes
-	// it return NumberNil).
-	"minx(a, b)": `least(CAST(a AS DOUBLE), CAST(b AS DOUBLE))`,
-	"maxx(a, b)": `greatest(CAST(a AS DOUBLE), CAST(b AS DOUBLE))`,
+	"round(x, n)":  `round(` + newColumnFuncPrefix + `num(x), try_cast(n AS INTEGER))`,
+	"floorx(x, u)": `floor(` + newColumnFuncPrefix + `num(x) * pow(10, try_cast(u AS DOUBLE))) / pow(10, try_cast(u AS DOUBLE))`,
+	// minx/maxx are the two-argument forms. v1 answers a null when either
+	// argument is not a number; DuckDB's least/greatest skip a null argument
+	// instead, so the null is checked for first.
+	"minx(a, b)": `CASE WHEN ` + newColumnFuncPrefix + `num(a) IS NULL OR ` + newColumnFuncPrefix + `num(b) IS NULL THEN NULL
+		ELSE least(` + newColumnFuncPrefix + `num(a), ` + newColumnFuncPrefix + `num(b)) END`,
+	"maxx(a, b)": `CASE WHEN ` + newColumnFuncPrefix + `num(a) IS NULL OR ` + newColumnFuncPrefix + `num(b) IS NULL THEN NULL
+		ELSE greatest(` + newColumnFuncPrefix + `num(a), ` + newColumnFuncPrefix + `num(b)) END`,
 
 	// --- text ------------------------------------------------------------
 	// v1's length is len(string) in Go - a byte count, not a character count -
@@ -156,14 +197,15 @@ var newColumnMacroBodies = map[string]string{
 	// left/right are byte-exact in DuckDB for ASCII and character-based beyond
 	// it, same as v1's s[:n] on a byte slice for ASCII. The cast is what lets
 	// them apply to a non-text column, which v1 allows via ValueToString.
-	"left(s, n)":  `left(CAST(s AS VARCHAR), CAST(n AS BIGINT))`,
-	"right(s, n)": `right(CAST(s AS VARCHAR), CAST(n AS BIGINT))`,
+	"left(s, n)":  `left(CAST(s AS VARCHAR), try_cast(n AS BIGINT))`,
+	"right(s, n)": `right(CAST(s AS VARCHAR), try_cast(n AS BIGINT))`,
 	// v1's split is 1-indexed and returns "" when the index is past the end.
 	// DuckDB's list indexing is also 1-based but yields NULL out of range, and a
 	// 0 or negative index means something else entirely there, so both are
 	// folded to the empty string.
-	"split(s, sep, n)": `CASE WHEN CAST(n AS BIGINT) < 1 THEN ''
-		ELSE COALESCE(str_split(CAST(s AS VARCHAR), CAST(sep AS VARCHAR))[CAST(n AS BIGINT)], '') END`,
+	"split(s, sep, n)": `CASE WHEN try_cast(n AS BIGINT) IS NULL THEN NULL
+		WHEN try_cast(n AS BIGINT) < 1 THEN ''
+		ELSE COALESCE(str_split(CAST(s AS VARCHAR), CAST(sep AS VARCHAR))[try_cast(n AS BIGINT)], '') END`,
 	"replace(s, a, b)": `replace(CAST(s AS VARCHAR), CAST(a AS VARCHAR), CAST(b AS VARCHAR))`,
 	// containsx/notcontainsx answer false/true for an empty needle or haystack
 	// rather than letting contains() decide (it calls every string a substring
@@ -182,11 +224,13 @@ var newColumnMacroBodies = map[string]string{
 		ELSE false END`,
 
 	// --- conditional -----------------------------------------------------
-	// v1's IFEL takes the else branch for a nil condition as well as a false
-	// one, which COALESCE is what expresses - a bare CASE WHEN c would also
-	// treat NULL as not-true, but only because SQL happens to agree here, and
-	// saying it explicitly keeps the two in step.
-	"ifel(c, a, b)": `CASE WHEN COALESCE(CAST(c AS BOOLEAN), false) THEN a ELSE b END`,
+	// v1's IFEL takes the else branch for a null and for the boolean false, and
+	// the then branch for anything else - including 0, '0', '' and the text
+	// 'false', which are values rather than false. try_cast only runs for an
+	// actual boolean, so a text or number condition never has to convert.
+	"ifel(c, a, b)": `CASE WHEN c IS NULL THEN b
+		WHEN typeof(c) = 'BOOLEAN' AND NOT try_cast(c AS BOOLEAN) THEN b
+		ELSE a END`,
 	// v1's EVAL returns its argument untouched; it exists only to group a
 	// condition in the qlbridge parser.
 	"eval(x)": `x`,
@@ -195,13 +239,26 @@ var newColumnMacroBodies = map[string]string{
 	// todate/totime parse text into a date / time of day, matching v1's
 	// civil.ParseDate and its ParseTime (which accepts 15:04:05.999999999,
 	// 15:04:05 and 15:04 - all three of which DuckDB's TIME cast also takes).
-	"todate(x)": `CAST(CAST(x AS VARCHAR) AS DATE)`,
-	"totime(x)": `CAST(CAST(x AS VARCHAR) AS TIME)`,
-	// date/time/datetimeutc build a value from numeric parts.
-	"date(y, m, d)":                    `make_date(CAST(y AS BIGINT), CAST(m AS BIGINT), CAST(d AS BIGINT))`,
-	"time(h, m, s)":                    `make_time(CAST(h AS BIGINT), CAST(m AS BIGINT), CAST(s AS DOUBLE))`,
-	"datetimeutc(y, mo, d, h, mi, se)": `make_timestamp(CAST(y AS BIGINT), CAST(mo AS BIGINT), CAST(d AS BIGINT), CAST(h AS BIGINT), CAST(mi AS BIGINT), CAST(se AS DOUBLE))`,
-	"today()":                          `current_date`,
+	"todate(x)": `try_cast(CAST(x AS VARCHAR) AS DATE)`,
+	"totime(x)": `try_cast(CAST(x AS VARCHAR) AS TIME)`,
+	// date/time build a value from numeric parts, and v1 answers a null for
+	// parts out of range (month 13, hour 25); try() turns DuckDB's error into
+	// that null.
+	"date(y, m, d)": `try(make_date(try_cast(y AS BIGINT), try_cast(m AS BIGINT), try_cast(d AS BIGINT)))`,
+	// time reads each part as a number truncated to an int, and anything else -
+	// a null included - as 0.
+	"time(h, m, s)": `try(make_time(CAST(trunc(COALESCE(` + newColumnFuncPrefix + `num(h), 0)) AS BIGINT),
+		CAST(trunc(COALESCE(` + newColumnFuncPrefix + `num(m), 0)) AS BIGINT),
+		trunc(COALESCE(` + newColumnFuncPrefix + `num(s), 0))))`,
+	// datetimeutc is Go's time.Date, which normalises out-of-range parts rather
+	// than rejecting them: month 13 of 2020 is January 2021, day 0 the last day
+	// of the month before. Adding each part to the first instant of the year
+	// does the same carrying.
+	"datetimeutc(y, mo, d, h, mi, se)": `try(make_timestamp(try_cast(y AS BIGINT), 1, 1, 0, 0, 0)
+		+ to_months(try_cast(mo AS INTEGER) - 1) + to_days(try_cast(d AS INTEGER) - 1)
+		+ to_hours(try_cast(h AS BIGINT)) + to_minutes(try_cast(mi AS BIGINT))
+		+ to_microseconds(CAST(try_cast(se AS DOUBLE) * 1000000 AS BIGINT)))`,
+	"today()": `current_date`,
 	// v1's plusdays returns a TimeValue - a timestamp - whatever it was handed,
 	// including for a date column, so the cast to TIMESTAMP is deliberate and
 	// not a widening of what DuckDB would do with date + integer. It is a
@@ -219,18 +276,105 @@ var newColumnMacroBodies = map[string]string{
 	// and yields NULL for the values that are not numbers, which is this
 	// package's reading of "nothing to add up" (see the note on
 	// NewColumnOperatorv2).
-	"sumx(x)": `sum(try_cast(x AS DOUBLE))`,
+	// COALESCE is v1's zero seed: a column with nothing to add up sums to 0.
+	"sumx(x)": `COALESCE(sum(try_cast(x AS DOUBLE)), 0)`,
 	// v1's average counts every row it is handed and only adds the ones that
 	// carry a number, so [null, 5, 2] averages to 7/3. SQL's avg() divides by
 	// the non-null count instead.
-	"average(x)": `( sum(try_cast(x AS DOUBLE)) / count(*) )`,
-	// lmnqlbridge rounds the weighted average to two decimals.
-	"weighted_average(v, w)": `round(sum(try_cast(v AS DOUBLE) * try_cast(w AS DOUBLE)) / sum(try_cast(w AS DOUBLE)), 2)`,
+	"average(x)": `( COALESCE(sum(try_cast(x AS DOUBLE)), 0) / count(*) )`,
+	// lmnqlbridge rounds the weighted average to two decimals. It divides in
+	// float64, so weights that sum to zero give ±Inf. The division is written as
+	// divide(): the session's `/` answers a null for any zero divisor (see
+	// newColumnv2Macros), while the function keeps IEEE semantics.
+	"weighted_average(v, w)": `round(divide(sum(try_cast(v AS DOUBLE) * try_cast(w AS DOUBLE)), sum(try_cast(w AS DOUBLE))), 2)`,
 	// mincol/maxcol are DuckDB's min/max, NOT v1's - see the note on
 	// NewColumnOperatorv2 for why this one difference is deliberate. They are
 	// still restricted to numbers, which is what v1's accumulators read.
 	"mincol(x)": `min(try_cast(x AS DOUBLE))`,
 	"maxcol(x)": `max(try_cast(x AS DOUBLE))`,
+
+	// --- qlbridge builtins -------------------------------------------------
+	// v1 also resolves qlbridge's own builtins (expr/builtins), so statements
+	// written against them have to keep working. The dotted ones (string.*,
+	// hash.*, encoding.*) are renamed to an underscore form by
+	// rewriteDottedFuncNames. Each body follows the Go implementation; a builtin
+	// that answers "not ok" there yields a null in v1's output.
+	"tolower(x)":          `lower(` + newColumnFuncPrefix + `text(x))`,
+	"string_lowercase(x)": `lower(` + newColumnFuncPrefix + `text(x))`,
+	"string_uppercase(x)": `upper(` + newColumnFuncPrefix + `text(x))`,
+	// string.titlecase is strings.Title: the first letter of every word upper
+	// cased and the rest left alone, a word starting after anything that is not
+	// a letter, a digit or an underscore.
+	"string_titlecase(x)": `CASE WHEN x IS NULL THEN NULL ELSE array_to_string([
+		CASE WHEN i = 1 OR NOT regexp_matches(substr(` + newColumnFuncPrefix + `text(x), i - 1, 1), '[\p{L}\p{N}_]')
+			THEN upper(substr(` + newColumnFuncPrefix + `text(x), i, 1)) ELSE substr(` + newColumnFuncPrefix + `text(x), i, 1) END
+		FOR i IN range(1, length(` + newColumnFuncPrefix + `text(x)) + 1)], '') END`,
+	"tostring(x)":     newColumnFuncPrefix + `text(x)`,
+	"strip(x)":        `CASE WHEN typeof(x) = 'VARCHAR' THEN trim(CAST(x AS VARCHAR), ' ' || chr(10) || chr(9) || chr(13)) END`,
+	"string_strip(x)": `CASE WHEN typeof(x) = 'VARCHAR' THEN trim(CAST(x AS VARCHAR), ' ' || chr(10) || chr(9) || chr(13)) END`,
+	// toint reads a timestamp as Unix milliseconds and truncates a float.
+	"toint(x)": `CASE WHEN typeof(x) = 'BOOLEAN' THEN NULL
+		WHEN typeof(x) IN ('TIMESTAMP', 'TIMESTAMP WITH TIME ZONE') THEN epoch_ms(try_cast(x AS TIMESTAMP))
+		ELSE CAST(trunc(try_cast(x AS DOUBLE)) AS BIGINT) END`,
+	"tonumber(x)": `CASE WHEN typeof(x) = 'BOOLEAN' THEN NULL ELSE try_cast(x AS DOUBLE) END`,
+	// tobool is strconv.ParseBool over the value's text.
+	"tobool(x)": `CASE WHEN ` + newColumnFuncPrefix + `text(x) IN ('1', 't', 'T', 'TRUE', 'true', 'True') THEN true
+		WHEN ` + newColumnFuncPrefix + `text(x) IN ('0', 'f', 'F', 'FALSE', 'false', 'False') THEN false END`,
+	// len counts the bytes of a string and answers 0 for anything else.
+	"len(x)": `CASE WHEN x IS NULL THEN NULL
+		WHEN typeof(x) = 'VARCHAR' THEN octet_length(encode(CAST(x AS VARCHAR))) ELSE 0 END`,
+	// hasprefix/hassuffix read a null subject as the empty string and give up
+	// on an empty affix.
+	"hasprefix(s, p)": `CASE WHEN COALESCE(` + newColumnFuncPrefix + `text(p), '') = '' THEN NULL
+		ELSE starts_with(COALESCE(` + newColumnFuncPrefix + `text(s), ''), ` + newColumnFuncPrefix + `text(p)) END`,
+	"hassuffix(s, p)": `CASE WHEN COALESCE(` + newColumnFuncPrefix + `text(p), '') = '' THEN NULL
+		ELSE ends_with(COALESCE(` + newColumnFuncPrefix + `text(s), ''), ` + newColumnFuncPrefix + `text(p)) END`,
+	// contains answers false, not null, when either side is missing or empty.
+	"contains(a, b)": `CASE WHEN COALESCE(` + newColumnFuncPrefix + `text(a), '') = ''
+		OR COALESCE(` + newColumnFuncPrefix + `text(b), '') = '' THEN false
+		ELSE contains(` + newColumnFuncPrefix + `text(a), ` + newColumnFuncPrefix + `text(b)) END`,
+	// string.index is strings.Index: a 0-based byte offset, null when absent.
+	"string_index(s, sub)": `CASE WHEN s IS NULL THEN NULL
+		WHEN strpos(` + newColumnFuncPrefix + `text(s), COALESCE(` + newColumnFuncPrefix + `text(sub), '')) = 0 THEN NULL
+		ELSE strpos(` + newColumnFuncPrefix + `text(s), COALESCE(` + newColumnFuncPrefix + `text(sub), '')) - 1 END`,
+	// string.substr is s[a:] or s[a:b]: null for a bound past the end.
+	"string_substr(s, a, b := NULL)": `CASE WHEN s IS NULL OR try_cast(a AS BIGINT) IS NULL OR try_cast(a AS BIGINT) < 0
+		OR octet_length(encode(` + newColumnFuncPrefix + `text(s))) < try_cast(a AS BIGINT) THEN NULL
+		WHEN b IS NULL THEN substr(` + newColumnFuncPrefix + `text(s), try_cast(a AS BIGINT) + 1)
+		WHEN try_cast(b AS BIGINT) < try_cast(a AS BIGINT)
+			OR octet_length(encode(` + newColumnFuncPrefix + `text(s))) < try_cast(b AS BIGINT) THEN NULL
+		ELSE substr(` + newColumnFuncPrefix + `text(s), try_cast(a AS BIGINT) + 1, try_cast(b AS BIGINT) - try_cast(a AS BIGINT)) END`,
+	// sqrt of a negative is NaN in Go, which v1 stores as a null.
+	"sqrt(x)": `CASE WHEN try_cast(x AS DOUBLE) < 0 THEN NULL ELSE sqrt(try_cast(x AS DOUBLE)) END`,
+	// The time builtins parse their argument (see duckAsTimestamp). yy is the
+	// two-digit year for 1900-2099, the full year otherwise.
+	"yy(x)": `CASE WHEN year(` + newColumnFuncPrefix + `as_ts(x)) >= 2000 THEN year(` + newColumnFuncPrefix + `as_ts(x)) - 2000
+		WHEN year(` + newColumnFuncPrefix + `as_ts(x)) >= 1900 THEN year(` + newColumnFuncPrefix + `as_ts(x)) - 1900
+		ELSE year(` + newColumnFuncPrefix + `as_ts(x)) END`,
+	"mm(x)":          `month(` + newColumnFuncPrefix + `as_ts(x))`,
+	"monthofyear(x)": `month(` + newColumnFuncPrefix + `as_ts(x))`,
+	"yymm(x)":        `strftime(` + newColumnFuncPrefix + `as_ts(x), '%y%m')`,
+	// Go's Weekday and DuckDB's dayofweek both count from Sunday = 0.
+	"dayofweek(x)": `dayofweek(` + newColumnFuncPrefix + `as_ts(x))`,
+	"hourofday(x)": `hour(` + newColumnFuncPrefix + `as_ts(x))`,
+	"exists(x)":    `x IS NOT NULL`,
+	// seconds reads a number as itself and text as a date's Unix time; v1 has
+	// no case for a timestamp value and answers null for one.
+	"seconds(x)": `CASE WHEN typeof(x) IN ('INTEGER', 'BIGINT', 'DOUBLE') THEN try_cast(x AS DOUBLE)
+		WHEN typeof(x) = 'VARCHAR' THEN epoch(try_cast(CAST(x AS VARCHAR) AS TIMESTAMP)) END`,
+	// eq/ne compare values, a null equal to nothing but a null; gt/ge/lt/le
+	// compare numbers and answer a null when either side is not one.
+	"eq(a, b)":              `a IS NOT DISTINCT FROM b`,
+	"ne(a, b)":              `a IS DISTINCT FROM b`,
+	"gt(a, b)":              `try_cast(a AS DOUBLE) > try_cast(b AS DOUBLE)`,
+	"ge(a, b)":              `try_cast(a AS DOUBLE) >= try_cast(b AS DOUBLE)`,
+	"lt(a, b)":              `try_cast(a AS DOUBLE) < try_cast(b AS DOUBLE)`,
+	"le(a, b)":              `try_cast(a AS DOUBLE) <= try_cast(b AS DOUBLE)`,
+	"hash_md5(x)":           `md5(` + newColumnFuncPrefix + `text(x))`,
+	"hash_sha1(x)":          `sha1(` + newColumnFuncPrefix + `text(x))`,
+	"hash_sha256(x)":        `sha256(` + newColumnFuncPrefix + `text(x))`,
+	"encoding_b64encode(x)": `to_base64(encode(` + newColumnFuncPrefix + `text(x)))`,
+	"encoding_b64decode(x)": `try(decode(from_base64(` + newColumnFuncPrefix + `text(x))))`,
 }
 
 // buildNewColumnMacros renders newColumnMacroBodies as CREATE MACRO statements.
@@ -285,13 +429,15 @@ var newColumnOrderedAggs = []string{
 		ELSE ( ( list_sort(array_agg(x) FILTER ( WHERE x IS NOT NULL ))[count(x) // 2]
 			+ list_sort(array_agg(x) FILTER ( WHERE x IS NOT NULL ))[count(x) // 2 + 1] ) / 2.0 ) END`,
 	// v1 averages the two middles with Go integer division on int64, which
-	// truncates toward zero - (-7 + -4)/2 is -5, not -6.
+	// truncates toward zero - (-7 + -4)/2 is -5, not -6 - and so does // on
+	// integers. The sum is taken in HUGEINT so two large middles cannot
+	// overflow.
 	`CREATE MACRO ` + newColumnFuncPrefix + `median_int(x) AS
 		CASE WHEN count(x) = 0 THEN NULL
 		WHEN count(x) % 2 = 1
 			THEN list_sort(array_agg(x) FILTER ( WHERE x IS NOT NULL ))[count(x) // 2 + 1]
-		ELSE CAST(trunc( ( list_sort(array_agg(x) FILTER ( WHERE x IS NOT NULL ))[count(x) // 2]
-			+ list_sort(array_agg(x) FILTER ( WHERE x IS NOT NULL ))[count(x) // 2 + 1] ) / 2.0 ) AS BIGINT) END`,
+		ELSE CAST( ( CAST(list_sort(array_agg(x) FILTER ( WHERE x IS NOT NULL ))[count(x) // 2] AS HUGEINT)
+			+ CAST(list_sort(array_agg(x) FILTER ( WHERE x IS NOT NULL ))[count(x) // 2 + 1] AS HUGEINT) ) // 2 AS BIGINT) END`,
 }
 
 // newColumnFuncs is every function name the macros above define, so the rewrite
@@ -310,7 +456,7 @@ func buildNewColumnFuncSet() map[string]bool {
 	}
 	// The functions handled by a rewrite rather than a macro body still have to
 	// be recognised as lmnqlbridge calls.
-	for _, name := range []string{"concat", "lmnagg", "first", "last", "median"} {
+	for _, name := range []string{"concat", "lmnagg", "first", "last", "median", "join", "oneof", "any"} {
 		out[name] = true
 	}
 	return out
@@ -347,10 +493,15 @@ var (
 // comparing a column against the text '&&' or 'contains' is data, not operators -
 // and are put back last.
 func translateNewColumnStatement(statement string, columnTypeMap map[string]types.CellDataType) (string, error) {
+	statement, err := doubleQuotedToLiterals(statement)
+	if err != nil {
+		return "", err
+	}
 	skeleton, literals, err := extractSQLLiterals(statement)
 	if err != nil {
 		return "", err
 	}
+	skeleton, idents, columnTypeMap := hideIdentifiers(skeleton, columnTypeMap)
 
 	// `||` is string concatenation in DuckDB and logical OR in qlbridge, so this
 	// has to happen before anything else looks at the operators.
@@ -367,13 +518,99 @@ func translateNewColumnStatement(statement string, columnTypeMap map[string]type
 	skeleton = duckEqNullRe.ReplaceAllString(skeleton, `$1 IS NULL`)
 	skeleton = duckNotEqNullRe.ReplaceAllString(skeleton, `$1 IS NOT NULL`)
 
+	skeleton = rewriteNullSafeEquality(skeleton)
+	skeleton = rewriteDottedFuncNames(skeleton)
 	skeleton = rewriteLmnAgg(skeleton, columnTypeMap)
 	skeleton = rewriteNewColumnConcat(skeleton)
+	skeleton = rewriteJoin(skeleton)
+	skeleton = rewriteVariadicBuiltins(skeleton, columnTypeMap)
+	skeleton = rewriteAbs(skeleton, columnTypeMap)
+	skeleton = rewriteStrftime(skeleton)
 	skeleton = rewriteOrderedAggs(skeleton, columnTypeMap)
 	skeleton = rewriteBoolOperands(skeleton)
 	skeleton = rewriteNewColumnFuncNames(skeleton)
 
-	return restoreSQLLiterals(skeleton, literals), nil
+	return restoreSQLLiterals(restoreIdentifiers(skeleton, idents), literals), nil
+}
+
+// identPlaceholderFmt stands in for a column name while the rewrites run. It
+// keeps the double quotes, so every rule that anchors on a quoted identifier
+// still finds the column, and replaces the name itself with something no rule
+// can read as SQL: a column called `First (EUR)` or `Date (Settle)` would
+// otherwise look like a call to first() or date() to the function rewrites.
+const identPlaceholderFmt = "\"\x00I%d\x00\""
+
+var identPlaceholderRe = regexp.MustCompile(`"\x00I(\d+)\x00"`)
+
+// hideIdentifiers swaps every quoted identifier in skeleton for a placeholder
+// and returns the identifiers in placeholder order. The returned type map is
+// columnTypeMap with each placeholder added under its column's type, so the
+// rewrites that pick an expansion by column type still can.
+func hideIdentifiers(skeleton string, columnTypeMap map[string]types.CellDataType) (string, []string, map[string]types.CellDataType) {
+	idents := make([]string, 0, 8)
+	typeMap := make(map[string]types.CellDataType, len(columnTypeMap)+8)
+	for k, v := range columnTypeMap {
+		typeMap[k] = v
+	}
+	hidden := duckQuotedIdentRe.ReplaceAllStringFunc(skeleton, func(ident string) string {
+		placeholder := fmt.Sprintf(identPlaceholderFmt, len(idents))
+		if colType, ok := columnTypeMap[unquoteDuckIdentifier(ident)]; ok {
+			typeMap[unquoteDuckIdentifier(placeholder)] = colType
+		}
+		idents = append(idents, ident)
+		return placeholder
+	})
+	return hidden, idents, typeMap
+}
+
+func restoreIdentifiers(skeleton string, idents []string) string {
+	return identPlaceholderRe.ReplaceAllStringFunc(skeleton, func(match string) string {
+		idx, err := strconv.Atoi(identPlaceholderRe.FindStringSubmatch(match)[1])
+		if err != nil || idx < 0 || idx >= len(idents) {
+			return match
+		}
+		return idents[idx]
+	})
+}
+
+// doubleQuotedToLiterals rewrites qlbridge's double-quoted strings as SQL's
+// single-quoted ones. qlbridge reads "_" as a string - CONCAT(`a`, "_", `b`)
+// joins with an underscore - where DuckDB would read it as a column name. A
+// NewColumn statement is written by whoever configured the transformation in
+// qlbridge's dialect, and column names in it are always backtick-quoted, so a
+// double quote there can only ever be a string.
+func doubleQuotedToLiterals(statement string) (string, error) {
+	var out strings.Builder
+	runes := []rune(statement)
+	for i := 0; i < len(runes); i++ {
+		switch runes[i] {
+		case '\'', '`':
+			// copy a single-quoted literal or a backtick identifier through
+			// whole, so a double quote inside one is left alone
+			quote := runes[i]
+			out.WriteRune(quote)
+			for i++; i < len(runes); i++ {
+				out.WriteRune(runes[i])
+				if runes[i] == quote {
+					break
+				}
+			}
+		case '"':
+			start := i
+			i++
+			for i < len(runes) && runes[i] != '"' {
+				i++
+			}
+			if i >= len(runes) {
+				return "", fmt.Errorf("unterminated string literal in statement: %s", statement)
+			}
+			content := strings.ReplaceAll(string(runes[start+1:i]), "'", "''")
+			out.WriteString("'" + content + "'")
+		default:
+			out.WriteRune(runes[i])
+		}
+	}
+	return out.String(), nil
 }
 
 // wrapNewColumnResult puts a translated statement's value through the result
@@ -534,6 +771,169 @@ func rewriteOrderedAggs(skeleton string, columnTypeMap map[string]types.CellData
 		})
 	}
 	return skeleton
+}
+
+// duckSimpleOperand is a column, a string literal or a number - the operands
+// rewriteNullSafeEquality knows the whole extent of.
+const duckSimpleOperand = `(?:"\x00I\d+\x00"|\x00L\d+\x00|-?\d+(?:\.\d+)?)`
+
+var duckEqualityRe = regexp.MustCompile(`(` + duckSimpleOperand + `)\s*(!=|<>|=)\s*(` + duckSimpleOperand + `)`)
+
+// rewriteNullSafeEquality gives = and != qlbridge's answer for a null operand
+// instead of SQL's null: a value equals nothing but another null, and is unequal
+// to everything else - so `n` = 7 over a null n is false, `n` != 7 true. Only a
+// comparison between two simple operands is rewritten, and only when neither
+// is also the operand of something that binds tighter (`a` + 1 = 2), since
+// that is the extent of what a regex can see; a comparison of two expressions
+// keeps SQL's null.
+func rewriteNullSafeEquality(skeleton string) string {
+	var out strings.Builder
+	last := 0
+	for _, m := range duckEqualityRe.FindAllStringSubmatchIndex(skeleton, -1) {
+		before := strings.TrimRight(skeleton[:m[0]], " ")
+		after := strings.TrimLeft(skeleton[m[1]:], " ")
+		if bindsTighterThanComparison(before, after) {
+			continue
+		}
+		left, op, right := skeleton[m[2]:m[3]], skeleton[m[4]:m[5]], skeleton[m[6]:m[7]]
+		out.WriteString(skeleton[last:m[0]])
+		if op == "=" {
+			out.WriteString(fmt.Sprintf("( %s IS NOT DISTINCT FROM %s )", left, right))
+		} else {
+			out.WriteString(fmt.Sprintf("COALESCE(%s <> %s, true)", left, right))
+		}
+		last = m[1]
+	}
+	out.WriteString(skeleton[last:])
+	return out.String()
+}
+
+// arithmeticOperators bind tighter than a comparison, so an operand next to one
+// belongs to the arithmetic rather than to the comparison.
+var arithmeticOperators = []string{"+", "-", "*", "/", "%", "||"}
+
+func bindsTighterThanComparison(before string, after string) bool {
+	for _, op := range arithmeticOperators {
+		if strings.HasSuffix(before, op) || strings.HasPrefix(after, op) {
+			return true
+		}
+	}
+	return false
+}
+
+// duckDottedFuncRe matches a call to one of qlbridge's dotted builtins.
+var duckDottedFuncRe = regexp.MustCompile(`(?i)\b(string|hash|encoding)\.([a-z0-9]+)\s*\(`)
+
+// rewriteDottedFuncNames points a call to a dotted qlbridge builtin -
+// string.uppercase(...) - at its macro, whose name cannot hold the dot. A dotted
+// name this file has no macro for is left as it is, and fails in DuckDB the way
+// any unknown function does.
+func rewriteDottedFuncNames(skeleton string) string {
+	return duckDottedFuncRe.ReplaceAllStringFunc(skeleton, func(match string) string {
+		groups := duckDottedFuncRe.FindStringSubmatch(match)
+		name := strings.ToLower(groups[1] + "_" + groups[2])
+		if !newColumnFuncs[name] {
+			return match
+		}
+		return newColumnFuncPrefix + name + "("
+	})
+}
+
+// rewriteJoin expands qlbridge's join(a, b, ..., sep), which like concat takes
+// any number of arguments. It joins the text of every string or number argument
+// with the last argument, skipping empty ones and anything else (a bool, a
+// timestamp, a null), and answers null when nothing is left.
+func rewriteJoin(skeleton string) string {
+	return replaceFuncCall(skeleton, "join", func(args string) string {
+		parts := splitStatements(args)
+		if len(parts) < 2 {
+			return "NULL"
+		}
+		sep := strings.TrimSpace(parts[len(parts)-1])
+		rendered := make([]string, 0, len(parts)-1)
+		for _, p := range parts[:len(parts)-1] {
+			p = strings.TrimSpace(p)
+			rendered = append(rendered, fmt.Sprintf(
+				`CASE WHEN typeof(%s) IN ('VARCHAR', 'INTEGER', 'BIGINT', 'DOUBLE', 'FLOAT', 'HUGEINT', 'SMALLINT', 'TINYINT') OR typeof(%s) LIKE 'DECIMAL%%' THEN %stext(%s) END`,
+				p, p, newColumnFuncPrefix, p))
+		}
+		list := fmt.Sprintf("list_filter([%s], y -> y IS NOT NULL AND y <> '')", strings.Join(rendered, ", "))
+		// array_length rather than len: len is a qlbridge builtin this file
+		// renames, and rewritten output still passes through that rename.
+		return fmt.Sprintf("CASE WHEN array_length(%s) = 0 THEN NULL ELSE array_to_string(%s, %stext(%s)) END",
+			list, list, newColumnFuncPrefix, sep)
+	})
+}
+
+// rewriteVariadicBuiltins expands the qlbridge builtins that, like concat, take
+// any number of arguments: oneof answers the first non-null argument, any
+// whether there is one.
+//
+// oneof hands back the argument itself, so its type is the argument's. When the
+// arguments are columns of one type that is what COALESCE yields; otherwise
+// DuckDB has no common type to give the result, and the arguments are taken as
+// text.
+func rewriteVariadicBuiltins(skeleton string, columnTypeMap map[string]types.CellDataType) string {
+	skeleton = replaceFuncCall(skeleton, "oneof", func(args string) string {
+		parts := splitStatements(args)
+		sameType := true
+		var first types.CellDataType
+		for i, p := range parts {
+			colType, isColumn := columnTypeMap[unquoteDuckIdentifier(strings.TrimSpace(p))]
+			if !isColumn || (i > 0 && colType != first) {
+				sameType = false
+				break
+			}
+			first = colType
+		}
+		if sameType {
+			return "COALESCE(" + args + ")"
+		}
+		texts := make([]string, len(parts))
+		for i, p := range parts {
+			texts[i] = newColumnFuncPrefix + "text(" + strings.TrimSpace(p) + ")"
+		}
+		return "COALESCE(" + strings.Join(texts, ", ") + ")"
+	})
+	return replaceFuncCall(skeleton, "any", func(args string) string {
+		parts := splitStatements(args)
+		tests := make([]string, len(parts))
+		for i, p := range parts {
+			tests[i] = "( " + strings.TrimSpace(p) + " ) IS NOT NULL"
+		}
+		return "( " + strings.Join(tests, " OR ") + " )"
+	})
+}
+
+// rewriteStrftime expands qlbridge's strftime(x, format) and its alias
+// extract. DuckDB's strftime only accepts a constant format, which a macro
+// parameter is not, so the call is written out with the format in place. The
+// output calls DuckDB's own strftime, which is not a name the function rewrite
+// below renames.
+func rewriteStrftime(skeleton string) string {
+	for _, name := range []string{"strftime", "extract"} {
+		skeleton = replaceFuncCall(skeleton, name, func(args string) string {
+			parts := splitStatements(args)
+			if len(parts) != 2 {
+				return "NULL"
+			}
+			return fmt.Sprintf("strftime(%sas_ts(%s), %s)", newColumnFuncPrefix,
+				strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1]))
+		})
+	}
+	return skeleton
+}
+
+// rewriteAbs points abs over an integer column at the macro that keeps it an
+// integer: v1's ABS returns an int for an int.
+func rewriteAbs(skeleton string, columnTypeMap map[string]types.CellDataType) string {
+	return replaceFuncCall(skeleton, "abs", func(arg string) string {
+		switch columnTypeMap[unquoteDuckIdentifier(strings.TrimSpace(arg))] {
+		case types.IntType, types.LongType:
+			return fmt.Sprintf("%sabs_int(%s)", newColumnFuncPrefix, arg)
+		}
+		return fmt.Sprintf("%sabs(%s)", newColumnFuncPrefix, arg)
+	})
 }
 
 // rewriteNewColumnConcat expands concat, whose argument count varies and so

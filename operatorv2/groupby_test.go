@@ -540,12 +540,10 @@ func TestGroupByNullKeyIsAGroup(t *testing.T) {
 	})
 }
 
-// TestGroupByAllNullGroup pins the one remaining disagreement over values: a
-// group with nothing to add up. v1's accumulator starts at zero and reports 0;
-// SQL's sum() is NULL, and v2's average divides by it so it is NULL too. The
-// null is the better answer - 0 cannot be told apart from a group that really
-// does sum to zero - and TestDuckNullHandling makes the same choice for the
-// aggregate path.
+// TestGroupByAllNullGroup pins a group with nothing to add up. v1's
+// accumulator starts at zero and reports 0 for sumx and average, which v2
+// reproduces (SQL's own sum() would be NULL); median has no value to pick and
+// is null in both.
 func TestGroupByAllNullGroup(t *testing.T) {
 	data := [][]string{
 		{"g1", "qty"},
@@ -559,8 +557,9 @@ func TestGroupByAllNullGroup(t *testing.T) {
 		method string
 		want   []string
 	}{
-		{"sumx", []string{"1|allnull|<null>", "2|allnull|<null>", "2|allnull|<null>", "1|real|10", "2|real|4", "2|real|6"}},
-		{"average", []string{"1|allnull|<null>", "2|allnull|<null>", "2|allnull|<null>", "1|real|5", "2|real|4", "2|real|6"}},
+		// v1's zero seed: nothing to add up is 0
+		{"sumx", []string{"1|allnull|0", "2|allnull|<null>", "2|allnull|<null>", "1|real|10", "2|real|4", "2|real|6"}},
+		{"average", []string{"1|allnull|0", "2|allnull|<null>", "2|allnull|<null>", "1|real|5", "2|real|4", "2|real|6"}},
 		{"median", []string{"1|allnull|<null>", "2|allnull|<null>", "2|allnull|<null>", "1|real|5", "2|real|4", "2|real|6"}},
 	} {
 		t.Run(tc.method, func(t *testing.T) {
