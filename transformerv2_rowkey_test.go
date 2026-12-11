@@ -167,16 +167,11 @@ func TestRowKeysMatchV1(t *testing.T) {
 		steps  []*types.TransformationStep
 		others map[string][][]string
 	}{
-		"filter":               {steps: keyedPipeline[:1]},
-		"filter matching none": {steps: []*types.TransformationStep{stepOf(types.Filter, `{"filterCriteria":{"criteria":{"field":"Quantity","operator":">","value":"1000000000"}}}`)}},
-		"new column":           {steps: keyedPipeline[1:2]},
-		"new column aggregate": {steps: []*types.TransformationStep{stepOf(types.NewColumn, "{\"statement\": \"SUMX(`Quantity`) AS `Total`\"}")}},
-		// the sort only makes the comparison possible: a group-by statement's
-		// groups come back in no particular order
-		"new column group by": {steps: []*types.TransformationStep{
-			stepOf(types.NewColumn, "{\"statement\": \"SUMX(`Quantity`) AS `Total`\", \"groupby\": \"Instrument Type\"}"),
-			stepOf(types.Sort, `{"orderBy":[{"columnName":"Total","ascending":true}]}`),
-		}},
+		"filter":                {steps: keyedPipeline[:1]},
+		"filter matching none":  {steps: []*types.TransformationStep{stepOf(types.Filter, `{"filterCriteria":{"criteria":{"field":"Quantity","operator":">","value":"1000000000"}}}`)}},
+		"new column":            {steps: keyedPipeline[1:2]},
+		"new column aggregate":  {steps: []*types.TransformationStep{stepOf(types.NewColumn, "{\"statement\": \"SUMX(`Quantity`) AS `Total`\"}")}},
+		"new column group by":   {steps: []*types.TransformationStep{stepOf(types.NewColumn, "{\"statement\": \"SUMX(`Quantity`) AS `Total`\", \"groupby\": \"Instrument Type\"}")}},
 		"sort":                  {steps: []*types.TransformationStep{stepOf(types.Sort, `{"orderBy":[{"columnName":"Quantity","ascending":true}]}`)}},
 		"sort descending":       {steps: []*types.TransformationStep{stepOf(types.Sort, `{"orderBy":[{"columnName":"Market Value (Base)","ascending":false}]}`)}},
 		"lookup":                {steps: keyedPipeline[4:5], others: right},

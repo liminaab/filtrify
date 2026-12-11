@@ -218,14 +218,23 @@ func (t *NewColumnOperatorv2) buildQuery(typedConfig *NewColumnConfiguration, he
 	}
 
 	sb.WriteString(" FROM ")
-	sb.WriteString(defaultTableName)
-	if typedConfig.GroupBy != "" {
-		if _, exists := columnTypeMap[typedConfig.GroupBy]; !exists {
-			return "", buildColumnNotExistsError(typedConfig.GroupBy)
-		}
-		sb.WriteString(" GROUP BY ")
-		sb.WriteString(quoteDuckIdentifier(typedConfig.GroupBy))
+	if typedConfig.GroupBy == "" {
+		sb.WriteString(defaultTableName)
+		return sb.String(), nil
 	}
+
+	if _, exists := columnTypeMap[typedConfig.GroupBy]; !exists {
+		return "", buildColumnNotExistsError(typedConfig.GroupBy)
+	}
+	// Groups come out in the order of their first row, as Aggregate's and
+	// GroupBy's do. A bare GROUP BY leaves the order to DuckDB's hash table,
+	// which differs from run to run (v1's is random too: a Go map).
+	sb.WriteString(defaultTableName)
+	sb.WriteString(" GROUP BY ")
+	sb.WriteString(quoteDuckIdentifier(typedConfig.GroupBy))
+	sb.WriteString(" ORDER BY min(")
+	sb.WriteString(duckRowPosition)
+	sb.WriteString(")")
 
 	return sb.String(), nil
 }

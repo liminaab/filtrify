@@ -40,6 +40,17 @@ const duckArrowViewName = "filtrify_arrow_src"
 // keeps the scan from being chopped up more finely than it processes.
 const duckArrowBatchSize = 8192
 
+// duckRowPositionColumn holds every input row's position (0, 1, 2, ...) in the
+// table a query reads, for the queries that need table order: first / last,
+// and ordering groups by their first row. DuckDB's own rowid cannot be relied
+// on for that - a user column called rowid (in any case) takes its place, and
+// then first / last read that column's order instead. A query reads the
+// position as duckRowPosition; it is never part of a result.
+const duckRowPositionColumn = "__filtrify_row_position"
+
+// duckRowPosition is duckRowPositionColumn as a query refers to it.
+var duckRowPosition = quoteDuckIdentifier(duckRowPositionColumn)
+
 // duckCompatMacros teaches DuckDB the lmnqlbridge function vocabulary the
 // query builders in this package emit. Only the functions DuckDB does not
 // already provide are listed - the deliberately suffixed lmnqlbridge names
@@ -126,6 +137,9 @@ func executeSQLQueryDuckWith(q string, dataset *types.DataSetv2, existingColumnT
 	if dataset.NumCols() == 0 {
 		return nil, errors.New("cannot execute a query against a dataset with no columns")
 	}
+	if dataset.GetColumn(duckRowPositionColumn) != nil {
+		return nil, fmt.Errorf("column name %q is reserved", duckRowPositionColumn)
+	}
 
 	translated := q
 	if !opts.skipTranslation {
@@ -182,7 +196,12 @@ func queryDuckArrow(ctx context.Context, driverConn driver.Conn, q string, datas
 		return nil, err
 	}
 
-	reader := array.NewTableReader(dataset.Table, duckArrowBatchSize)
+	source, err := withRowPositions(dataset)
+	if err != nil {
+		return nil, err
+	}
+	defer source.Release()
+	reader := array.NewTableReader(source, duckArrowBatchSize)
 	defer reader.Release()
 	releaseView, err := ar.RegisterView(reader, duckArrowViewName)
 	if err != nil {
@@ -232,6 +251,43 @@ func queryDuckArrow(ctx context.Context, driverConn driver.Conn, q string, datas
 	defer result.Release()
 
 	return duckResultToDataSet(result, existingColumnTypeMap)
+}
+
+// withRowPositions returns dataset's table with duckRowPositionColumn appended,
+// numbering the rows in table order. The caller releases it.
+func withRowPositions(dataset *types.DataSetv2) (arrow.Table, error) {
+	b := array.NewInt64Builder(types.Allocator)
+	defer b.Release()
+	n := dataset.NumRows()
+	b.Reserve(int(n))
+	for i := range n {
+		b.Append(i)
+	}
+	positions := b.NewArray()
+	defer positions.Release()
+
+	field := arrow.Field{Name: duckRowPositionColumn, Type: arrow.PrimitiveTypes.Int64}
+	chunked := arrow.NewChunked(field.Type, []arrow.Array{positions}) // retains positions
+	defer chunked.Release()
+
+	cols := make([]arrow.Column, 0, dataset.NumCols()+1)
+	defer func() {
+		for i := range cols {
+			cols[i].Release()
+		}
+	}()
+	fields := make([]arrow.Field, 0, dataset.NumCols()+1)
+	for i := range dataset.NumCols() {
+		col := dataset.Column(int(i))
+		col.Retain()
+		cols = append(cols, *col)
+		fields = append(fields, col.Field())
+	}
+	cols = append(cols, *arrow.NewColumn(field, chunked)) // retains chunked
+	fields = append(fields, field)
+
+	metadata := dataset.Schema().Metadata()
+	return array.NewTable(arrow.NewSchema(fields, &metadata), cols, n), nil
 }
 
 // duckExec runs a statement whose result is not needed, draining and releasing
@@ -564,15 +620,21 @@ func canonicalDuckResultType(dt arrow.DataType, existing types.CellDataType, has
 }
 
 func duckResultToDataSet(reader array.RecordReader, existingColumnTypeMap map[string]types.CellDataType) (*types.DataSetv2, error) {
-	srcFields := reader.Schema().Fields()
-	fields := make([]arrow.Field, len(srcFields))
-	for i, f := range srcFields {
+	// srcIdx[i] is the result column fields[i] is read from; the row positions
+	// are internal and never come back, even from a SELECT *
+	var fields []arrow.Field
+	var srcIdx []int
+	for i, f := range reader.Schema().Fields() {
+		if f.Name == duckRowPositionColumn {
+			continue
+		}
 		existing, ok := existingColumnTypeMap[f.Name]
-		fields[i] = arrow.Field{
+		fields = append(fields, arrow.Field{
 			Name:     f.Name,
 			Type:     canonicalDuckResultType(f.Type, existing, ok),
 			Nullable: true,
-		}
+		})
+		srcIdx = append(srcIdx, i)
 	}
 
 	dataSchema := arrow.NewSchema(fields, nil)
@@ -583,7 +645,7 @@ func duckResultToDataSet(reader array.RecordReader, existingColumnTypeMap map[st
 		rec := reader.RecordBatch()
 		for i := range fields {
 			arrayBuilder := rowBuilder.Field(i)
-			col := rec.Column(i)
+			col := rec.Column(srcIdx[i])
 			for row := 0; row < col.Len(); row++ {
 				if col.IsNull(row) {
 					arrayBuilder.AppendNull()

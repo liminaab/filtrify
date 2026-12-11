@@ -769,3 +769,96 @@ func TestNewColumnV2DependencyChain(t *testing.T) {
 		}
 	}
 }
+
+// TestNewColumnGroupByOrder pins the order a group-by statement's groups come
+// out in: that of each group's first row, on every run - including over a
+// column named rowid, which must not stand in for the row positions.
+func TestNewColumnGroupByOrder(t *testing.T) {
+	data := [][]string{{"g", "q", "rowid"}}
+	order := []string{"c", "a", "e", "b", "d"}
+	totals := map[string]map[string]float64{"q": {}, "rowid": {}}
+	for i := range 2000 {
+		g := order[(i*i)%len(order)]
+		if i < len(order) {
+			g = order[i]
+		}
+		data = append(data, []string{g, strconv.Itoa(i), strconv.Itoa(-i * i)})
+		totals["q"][g] += float64(i)
+		totals["rowid"][g] += float64(-i * i)
+	}
+
+	for _, column := range []string{"q", "rowid"} {
+		var want []float64
+		for _, g := range order {
+			want = append(want, totals[column][g])
+		}
+		for run := range 20 {
+			_, out, _, err := runNewColumnBoth(t, data, "SUMX(`"+column+"`) AS `total`", "g")
+			if err != nil {
+				t.Fatalf("%s: %v", column, err)
+			}
+			var got []float64
+			for v := range out.ValuesByName[float64]("total") {
+				got = append(got, *v)
+			}
+			if len(got) != len(want) {
+				t.Fatalf("%s run %d: totals %v, want %v", column, run, got, want)
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Fatalf("%s run %d: totals %v, want %v (groups in first-row order)", column, run, got, want)
+				}
+			}
+		}
+	}
+}
+
+// TestRowidColumnKeepsTableOrder runs the operators that depend on table order
+// - first / last, groups in first-row order, GroupBy's detail rows - over a
+// table with a column called rowid, which used to stand in for DuckDB's row
+// numbers and reorder everything by its values instead.
+func TestRowidColumnKeepsTableOrder(t *testing.T) {
+	run := func(t *testing.T, header string, op types.TransformationOperatorv2, config string) string {
+		t.Helper()
+		data := [][]string{{"g", "q", header}, {"a", "1", "9"}, {"a", "2", "1"}, {"b", "3", "5"}, {"a", "4", "0"}, {"c", "5", "-1"}}
+		ds, err := conversion.ConvertToTypedDatav2(data, true, true, nil, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ds.Release()
+		out, err := op.Transform(ds, config, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", header, err)
+		}
+		defer out.Release()
+		var sb strings.Builder
+		for i := range out.NumCols() {
+			col := out.Column(int(i))
+			if col.Name() == header {
+				continue
+			}
+			sb.WriteString(col.Name() + "=" + col.Data().Chunk(0).String() + " ")
+		}
+		return sb.String()
+	}
+
+	for name, tc := range map[string]struct {
+		op     types.TransformationOperatorv2
+		config string
+	}{
+		"aggregate first/last": {&AggregateOperator{}, `{"groupby":["g"],"select":[{"columns":["q"],"method":"first"},{"columns":["q"],"method":"last"}]}`},
+		"group by":             {&GroupByOperator{}, `{"groupby":["g"],"select":[{"columns":["q"],"method":"first"},{"columns":["q"],"method":"last"}]}`},
+		"new column first":     {&NewColumnOperatorv2{}, `{"statement":"FIRST(` + "`q`" + `) AS ` + "`f`" + `"}`},
+		"new column last":      {&NewColumnOperatorv2{}, `{"statement":"LAST(` + "`q`" + `) AS ` + "`l`" + `"}`},
+		"new column group by":  {&NewColumnOperatorv2{}, `{"statement":"LAST(` + "`q`" + `) AS ` + "`l`" + `","groupby":"g"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			want := run(t, "other", tc.op, tc.config)
+			for _, header := range []string{"rowid", "RowID", "ROWID"} {
+				if got := run(t, header, tc.op, tc.config); got != want {
+					t.Errorf("with a column called %s:\n got %s\nwant %s", header, got, want)
+				}
+			}
+		})
+	}
+}

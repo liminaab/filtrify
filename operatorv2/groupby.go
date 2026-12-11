@@ -219,10 +219,14 @@ func buildGroupByQuery(cfg *GroupByConfiguration, headers []string, columnTypeMa
 	// first-appearance positions are what orders the groups further down.
 	sb.WriteString("WITH ")
 	sb.WriteString(quoteGroupByIdent(srcName))
-	sb.WriteString(" AS ( SELECT *, rowid AS ")
+	sb.WriteString(" AS ( SELECT *, ")
+	sb.WriteString(duckRowPosition)
+	sb.WriteString(" AS ")
 	sb.WriteString(quoteGroupByIdent(ridCol))
 	for i := range groupBy {
-		sb.WriteString(", min(rowid) OVER ( PARTITION BY ")
+		sb.WriteString(", min(")
+		sb.WriteString(duckRowPosition)
+		sb.WriteString(") OVER ( PARTITION BY ")
 		sb.WriteString(quotedGroupByList(groupBy[:i+1]))
 		sb.WriteString(" ) AS ")
 		sb.WriteString(quoteGroupByIdent(ordCols[i]))

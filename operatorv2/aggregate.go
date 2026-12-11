@@ -129,8 +129,8 @@ func buildAggregateQuery(cfg *AggregateConfiguration, headers []string, columnTy
 		cols = append(cols, quoteDuckIdentifier(gb))
 	}
 	sb.WriteString(strings.Join(cols, ", "))
-	sb.WriteString(fmt.Sprintf(" FROM ( SELECT *, rowid AS %s FROM %s ) AS %s",
-		quoteDuckIdentifier(ridCol), defaultTableName, quoteDuckIdentifier(ridCol+"_src")))
+	sb.WriteString(fmt.Sprintf(" FROM ( SELECT *, %s AS %s FROM %s ) AS %s",
+		duckRowPosition, quoteDuckIdentifier(ridCol), defaultTableName, quoteDuckIdentifier(ridCol+"_src")))
 	if len(cfg.GroupBy) > 0 {
 		sb.WriteString(" GROUP BY ")
 		sb.WriteString(quotedColumnList(cfg.GroupBy))

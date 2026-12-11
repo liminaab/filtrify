@@ -451,8 +451,8 @@ does not exist. Each operator then does what it does for any unknown column:
   - `rowsOf` maps the key column to `DataRow.Key`.
   - Clean under `-tags=duckdb_arrow,assert` and `-race`.
 
-Found on the way (not key-related, added to the backlog): NewColumn with a
-`groupby` returns its groups in a different order on every run.
+Found on the way (not key-related, fixed afterwards, see Phase 5): NewColumn
+with a `groupby` returned its groups in a different order on every run.
 
 ### Consumer port note (exportmanager, when it moves to v2)
 
@@ -480,9 +480,16 @@ Conversion / infrastructure:
 - [x] Row `Key` is not carried in v2 → done in Phase 6.
 
 Operators:
-- [ ] NewColumn with `groupby`: groups come back in random order on every run
-      (DuckDB GROUP BY without ORDER BY). Aggregate/GroupBy order groups by
-      first appearance; do the same here.
+- [x] NewColumn with `groupby`: groups came back in random order on every run
+      (DuckDB GROUP BY without ORDER BY). Now ordered by first row, like
+      Aggregate/GroupBy (`TestNewColumnGroupByOrder`). v1's order is random
+      too (Go map), so this is a deviation only in being deterministic.
+- [x] A user column called `rowid` (any case) took the place of DuckDB's
+      rowid, so Aggregate/GroupBy/NewColumn `first`/`last`, GroupBy's detail
+      row order and group order followed that column's values instead of table
+      order. Every DuckDB query now gets an explicit position column
+      (`duckRowPositionColumn`, appended to the Arrow input and never returned
+      in a result) and all builders use it (`TestRowidColumnKeepsTableOrder`).
 - [ ] Lookup `appendArrayValue` (`lookup.go:75-141`) — support float32, decimal,
       list etc., or convert unsupported types to text.
 - [ ] JSON — timestamps rendered in UTC vs v1's original offset; decide and
@@ -502,6 +509,8 @@ Hygiene:
 ## Log
 
 Record decisions and finished work here (date — what — where).
+
+- 2026-12-11 — NewColumn group-by groups ordered by first row; `rowid` user column no longer breaks table order (explicit position column in every DuckDB query).
 
 - 2026-12-11 — Phase 6 done: row keys as reserved last column; keepRowKeys/dropRowKeys wrappers; GroupBy drops keys like v1 (user decision); keys kept in Parquet (user decision); MigrateToV2 carries keys.
 

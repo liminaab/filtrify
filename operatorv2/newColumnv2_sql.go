@@ -389,7 +389,7 @@ func buildNewColumnMacros() []string {
 // newColumnOrderedAggs are the aggregates whose result depends on the order the
 // rows arrive in, which a macro body cannot express - an ORDER BY inside an
 // aggregate call is syntax, not an argument, so these are written as macros over
-// an explicit rowid rather than built by the loop above. rewriteOrderedAggs
+// an explicit row position rather than built by the loop above. rewriteOrderedAggs
 // supplies that argument at the call site.
 //
 // Why each needs pinning (all measured against v1's aggregators):
@@ -755,9 +755,9 @@ func rewriteOrderedAggs(skeleton string, columnTypeMap map[string]types.CellData
 		skeleton = replaceFuncCall(skeleton, name, func(arg string) string {
 			switch name {
 			case "first", "last":
-				// rowid is the table's physical row number, which is the order
-				// v1's aggregator is fed rows in.
-				return fmt.Sprintf("%s%s_ord(%s, rowid)", newColumnFuncPrefix, name, arg)
+				// the row's position in the table, which is the order v1's
+				// aggregator is fed rows in
+				return fmt.Sprintf("%s%s_ord(%s, %s)", newColumnFuncPrefix, name, arg, duckRowPosition)
 			default:
 				suffix := "other"
 				switch columnTypeMap[unquoteDuckIdentifier(strings.TrimSpace(arg))] {
