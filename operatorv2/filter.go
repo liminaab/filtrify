@@ -1,3 +1,5 @@
+//go:build duckdb_arrow
+
 package operatorv2
 
 import (
@@ -8,9 +10,11 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/araddon/qlbridge/qlbdriver"
 	"github.com/liminaab/filtrify/types"
 )
+
+// The duckdb_arrow tag is required for the same reason as on groupby.go: the
+// filter runs through executeSQLQueryDuck, which only exists under that tag.
 
 type FilterOperator struct {
 }
@@ -74,10 +78,10 @@ func (t *FilterOperator) buildTimestampQuery(c *Criteria) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("`%s` %s todatetime('%s')", c.FieldName, c.Operator, dynamicDate), nil
+		return fmt.Sprintf("%s %s todatetime('%s')", c.FieldName, c.Operator, dynamicDate), nil
 	}
 
-	return fmt.Sprintf("`%s` %s todatetime('%s')", c.FieldName, c.Operator, c.Value), nil
+	return fmt.Sprintf("%s %s todatetime('%s')", c.FieldName, c.Operator, c.Value), nil
 }
 
 func (t *FilterOperator) getDynamicDate(c *Criteria) (string, error) {
@@ -113,10 +117,10 @@ func (t *FilterOperator) buildDateQuery(c *Criteria) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("`%s` %s todate('%s')", c.FieldName, c.Operator, dynamicDate), nil
+		return fmt.Sprintf("%s %s todate('%s')", c.FieldName, c.Operator, dynamicDate), nil
 	}
 
-	return fmt.Sprintf("`%s` %s todate('%s')", c.FieldName, c.Operator, c.Value), nil
+	return fmt.Sprintf("%s %s todate('%s')", c.FieldName, c.Operator, c.Value), nil
 }
 
 func (t *FilterOperator) buildComparisonQuery(c *Criteria, colType types.CellDataType) (string, error) {
@@ -126,7 +130,7 @@ func (t *FilterOperator) buildComparisonQuery(c *Criteria, colType types.CellDat
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("`%s` %s %d", c.FieldName, c.Operator, i), nil
+		return fmt.Sprintf("%s %s %d", c.FieldName, c.Operator, i), nil
 	case types.DoubleType:
 		i, err := parsePercentage(c.Value)
 		if err != nil {
@@ -135,7 +139,7 @@ func (t *FilterOperator) buildComparisonQuery(c *Criteria, colType types.CellDat
 				return "", err
 			}
 		}
-		return fmt.Sprintf("`%s` %s %f", c.FieldName, c.Operator, i), nil
+		return fmt.Sprintf("%s %s %f", c.FieldName, c.Operator, i), nil
 	case types.TimestampType:
 		return t.buildTimestampQuery(c)
 	case types.DateType:
@@ -148,18 +152,18 @@ func (t *FilterOperator) buildComparisonQuery(c *Criteria, colType types.CellDat
 func (t *FilterOperator) buildContainsQuery(c *Criteria, colType types.CellDataType) (string, error) {
 	switch colType {
 	case types.StringType:
-		return fmt.Sprintf("`%s` %s '%s'", c.FieldName, c.Operator, c.Value), nil
+		return fmt.Sprintf("%s %s '%s'", c.FieldName, c.Operator, c.Value), nil
 	default:
 		return "", errors.New("invalid comparison on filter query")
 	}
 }
 
 func (t *FilterOperator) buildEmptyQuery(c *Criteria, colType types.CellDataType) (string, error) {
-	return fmt.Sprintf("(`%s` = NULL OR `%s` = '')", c.FieldName, c.FieldName), nil
+	return fmt.Sprintf("(%s = NULL OR %s = '')", c.FieldName, c.FieldName), nil
 }
 
 func (t *FilterOperator) buildNotEmptyQuery(c *Criteria, colType types.CellDataType) (string, error) {
-	return fmt.Sprintf("NOT (`%s` = NULL OR `%s` = '')", c.FieldName, c.FieldName), nil
+	return fmt.Sprintf("NOT (%s = NULL OR %s = '')", c.FieldName, c.FieldName), nil
 }
 
 func (t *FilterOperator) buildEqualsQuery(c *Criteria, colType types.CellDataType) (string, error) {
@@ -170,28 +174,28 @@ func (t *FilterOperator) buildEqualsQuery(c *Criteria, colType types.CellDataTyp
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("`%s` %s %d", c.FieldName, c.Operator, i), nil
+		return fmt.Sprintf("%s %s %d", c.FieldName, c.Operator, i), nil
 	case types.TimestampType:
 		// TODO define format smartly - think about this
 		return t.buildTimestampQuery(c)
 	case types.DateType:
 		return t.buildDateQuery(c)
 	case types.TimeOfDayType:
-		return fmt.Sprintf("`%s` %s totime('%s')", c.FieldName, c.Operator, c.Value), nil
+		return fmt.Sprintf("%s %s totime('%s')", c.FieldName, c.Operator, c.Value), nil
 	case types.StringType:
-		return fmt.Sprintf("`%s` %s '%s'", c.FieldName, c.Operator, c.Value), nil
+		return fmt.Sprintf("%s %s '%s'", c.FieldName, c.Operator, c.Value), nil
 	case types.DoubleType:
 		i, err := strconv.ParseFloat(c.Value, 64)
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("`%s` %s %f", c.FieldName, c.Operator, i), nil
+		return fmt.Sprintf("%s %s %f", c.FieldName, c.Operator, i), nil
 	case types.BoolType:
 		data := strings.ToLower(c.Value)
 		if data == "true" {
-			return fmt.Sprintf("`%s` %s %s", c.FieldName, c.Operator, data), nil
+			return fmt.Sprintf("%s %s %s", c.FieldName, c.Operator, data), nil
 		} else if data == "false" {
-			return fmt.Sprintf("`%s` %s %s", c.FieldName, c.Operator, data), nil
+			return fmt.Sprintf("%s %s %s", c.FieldName, c.Operator, data), nil
 		} else {
 			return "", errors.New("invalid boolean value")
 		}
@@ -220,12 +224,30 @@ func (t *FilterOperator) buildCriteriaText(c *Criteria, columnTypeMap map[string
 		return "", buildColumnNotExistsError(c.FieldName)
 	}
 
+	// The builders below splice the field name and the value into the query
+	// as they are, so both are made safe here, once: the name as a quoted
+	// identifier and the value as the contents of a string literal. v1 does
+	// neither, which makes a value like O'Brien a parse error there and a
+	// column name with a backtick in it unusable. The value is only ever
+	// written between single quotes or parsed as a number, a bool or a dynamic
+	// date first, none of which a doubled quote changes.
+	quoted := *c
+	quoted.FieldName = quoteDuckIdentifier(c.FieldName)
+	quoted.Value = strings.ReplaceAll(c.Value, "'", "''")
+	c = &quoted
+
 	switch c.Operator {
 	case "<", "<=", ">", ">=":
 		// valid for numerical and timestamp
 		return t.buildComparisonQuery(c, colType)
 	case "=", "!=":
 		// valid for all data types
+		if c.Operator == "!=" {
+			// qlbridge answers true for a null compared unequal to a value, so
+			// v1 keeps the rows where the field is empty. SQL's != is null for
+			// them and would drop them; IS DISTINCT FROM is the null-aware form.
+			c.Operator = "IS DISTINCT FROM"
+		}
 		return t.buildEqualsQuery(c, colType)
 	case "CONTAINS", "NOT CONTAINS":
 		// valid for string
@@ -297,6 +319,17 @@ func (t *FilterOperator) buildWhereClause(statement *FilterCriteria, columnTypeM
 		return "", errors.New("invalid where clause configuration")
 	}
 
+	// chainWith is written into the query verbatim, so anything but a logical
+	// connective would be SQL taken from the configuration. v1 has the same
+	// hole; its parser happens to answer a stray token with no rows.
+	for _, chain := range statement.ChainWith {
+		switch strings.ToUpper(strings.TrimSpace(chain)) {
+		case "AND", "OR":
+		default:
+			return "", fmt.Errorf("invalid chainWith value %q in filter: only AND and OR are allowed", chain)
+		}
+	}
+
 	for i, stmt := range statement.NestedCriterias {
 		var q string
 		if t.isListComparison(stmt) {
@@ -350,16 +383,31 @@ func (t *FilterOperator) Transform(dataset *types.DataSetv2, config string, _ ma
 	return newDataset, nil
 }
 
-const liminaKeyColumn = "reserved_limina_row_key"
-
+// TransformTyped runs the filter in DuckDB. The query is the one v1 builds -
+// same where clause, same lmnqlbridge dialect, translated by
+// executeSQLQueryDuck - with three differences, all where v1 loses something:
+//
+//   - The result keeps the input's schema. v1 re-infers every column from the
+//     values that survived the filter, so an IntType column comes back LongType
+//     and a filter that matches nothing, or leaves a column with nothing but
+//     nulls, types those columns null - after which a second filter on them
+//     fails with "unknown column type".
+//   - Field names and values are quoted (see buildCriteriaText), so a value
+//     like O'Brien filters instead of failing to parse.
+//   - chainWith only accepts AND / OR (see buildWhereClause).
+//
+// v1 also carries a row key through the query; a v2 table has no row keys, so
+// there is nothing to carry.
 func (t *FilterOperator) TransformTyped(dataset *types.DataSetv2, typedConfig *FilterConfiguration) (*types.DataSetv2, error) {
+	if dataset == nil || dataset.Table == nil {
+		return nil, errors.New("cannot filter a nil dataset")
+	}
 
-	headers, colTypeMap := extractHeadersAndTypeMap(dataset)
-	//headers, colTypeMap, dataset = addKeyRowToDataset(headers, colTypeMap, dataset)
+	headers, colTypeMap := schemaHeadersAndTypeMap(dataset)
 
 	var sb strings.Builder
 	sb.WriteString("SELECT ")
-	sb.WriteString(buildSelectStatement(headers))
+	sb.WriteString(quotedColumnList(headers))
 	sb.WriteString(" FROM ")
 	sb.WriteString(defaultTableName)
 	sb.WriteString(" WHERE ")
@@ -370,13 +418,7 @@ func (t *FilterOperator) TransformTyped(dataset *types.DataSetv2, typedConfig *F
 	sb.WriteString(whereClause)
 	fullQuery := sb.String()
 
-	resultDataSet, err := executeSQLQuery(fullQuery, dataset, colTypeMap)
-	if err != nil {
-		return nil, err
-	}
-	// we need to remove the limina_key and add it back to the dataset
-	//resultDataSet = removeAndAssignRowKey(resultDataSet)
-	return resultDataSet, nil
+	return executeSQLQueryDuck(fullQuery, dataset, colTypeMap)
 }
 
 func (t *FilterOperator) buildConfiguration(config string) (*FilterConfiguration, error) {

@@ -105,13 +105,10 @@ const duckEmptyToNull = `CREATE MACRO ` + newColumnFuncPrefix + `result(x) AS CA
 // macro per function, measured against the Go implementation in
 // lmnqlbridge/operator rather than against the name.
 //
-// The SET comes first and is not a macro: DuckDB's session timezone defaults to
-// the machine's, and a TIMESTAMP WITH TIME ZONE cast through TIMESTAMP (which
-// plusdays does) would then shift the clock - a 12:00:00 value came back
-// 13:00:00 on a UTC+1 machine. Every timestamp in this package is UTC, so the
-// session is pinned to UTC and the cast becomes the identity it is meant to be.
+// plusdays casts a TIMESTAMP WITH TIME ZONE through TIMESTAMP, which is only the
+// identity it is meant to be because executeSQLQueryDuckWith pins the session
+// timezone to UTC.
 var newColumnv2Macros = append([]string{
-	`SET TimeZone='UTC'`,
 	duckValueText,
 	duckTruthy,
 	duckEmptyToNull,

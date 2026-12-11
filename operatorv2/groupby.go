@@ -9,7 +9,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/araddon/qlbridge/expr"
 	_ "github.com/araddon/qlbridge/qlbdriver"
+	"github.com/liminaab/filtrify/lmnqlbridge"
 	"github.com/liminaab/filtrify/types"
 )
 
@@ -106,7 +108,7 @@ func (t *GroupByOperator) Transform(dataset *types.DataSetv2, config string, _ m
 	}
 
 	headers, columnTypeMap := extractHeadersAndTypeMap(dataset)
-	query, err := buildGroupByQuery(typedConfig, headers, columnTypeMap)
+	query, aggregateTypes, err := buildGroupByQuery(typedConfig, headers, columnTypeMap)
 	if err != nil {
 		return nil, err
 	}
@@ -115,8 +117,17 @@ func (t *GroupByOperator) Transform(dataset *types.DataSetv2, config string, _ m
 	// would be typed from whatever DuckDB computed in - int64 for an INTEGER
 	// literal. v1's level is an IntType cell, so declare it one and let
 	// canonicalDuckResultType pin it to int32.
+	//
+	// Each aggregate column gets the type v1's aggregator gives it - a double
+	// for sumx over integers, not the int64 DuckDB's exact sum would otherwise
+	// be materialised as. The level N+1 rows show the original values in the
+	// same column, converted to that type; v1, being row-based, keeps their own
+	// type cell by cell, which a column cannot.
 	resultTypeMap := make(map[string]types.CellDataType, len(columnTypeMap)+1)
 	for k, v := range columnTypeMap {
+		resultTypeMap[k] = v
+	}
+	for k, v := range aggregateTypes {
 		resultTypeMap[k] = v
 	}
 	resultTypeMap[GroupLevelColName] = types.IntType
@@ -132,9 +143,8 @@ type groupByAggregate struct {
 	// column it reads, so two selects over the same column are told apart by a
 	// suffix - sumx(qty) is "qty" and an average(qty) after it is "qty1".
 	alias string
-	// expr is the aggregate expression, already aliased, as the AggregateOperator
-	// would have written it. Sharing buildLiminaAggSelectStatement is what keeps
-	// the two operators agreeing on what a method means.
+	// expr is the aggregate expression, already aliased, as v1's
+	// AggregateOperator would have written it (buildLiminaAggSelectStatement).
 	expr string
 	// source is the input column the level N+1 rows show under alias, or "" when
 	// the alias is not an input column - which happens exactly for the suffixed
@@ -145,6 +155,8 @@ type groupByAggregate struct {
 	// nearest thing to an answer - the original row has no second value to show
 	// under the suffixed name - so the rest of the result survives.
 	source string
+	// resultType is the type v1 gives the aggregate (v1AggregateResultType).
+	resultType types.CellDataType
 }
 
 // buildGroupByQuery writes the whole operation as one query, in the lmnqlbridge
@@ -152,27 +164,29 @@ type groupByAggregate struct {
 // `x = NULL` for a null test - which executeSQLQueryDuck translates into
 // DuckDB's (see translateToDuckSQL). Identifiers are the one exception, quoted
 // straight to the target dialect; quoteGroupByIdent says why.
-func buildGroupByQuery(cfg *GroupByConfiguration, headers []string, columnTypeMap map[string]types.CellDataType) (string, error) {
+//
+// It also returns the type each aggregate column is to be materialised as.
+func buildGroupByQuery(cfg *GroupByConfiguration, headers []string, columnTypeMap map[string]types.CellDataType) (string, map[string]types.CellDataType, error) {
 	groupBy := cfg.GroupBy
 
 	seenGroupBy := make(map[string]bool, len(groupBy))
 	for _, gb := range groupBy {
 		if _, exists := columnTypeMap[gb]; !exists {
-			return "", buildColumnNotExistsError(gb)
+			return "", nil, buildColumnNotExistsError(gb)
 		}
 		// v1 indexes its merged rows by position and assumes every group-by
 		// column is a distinct one, so a repeat walks off the end of the row and
 		// panics. Say what is wrong instead.
 		if seenGroupBy[gb] {
-			return "", fmt.Errorf("column “%s” is listed more than once in groupby", gb)
+			return "", nil, fmt.Errorf("column “%s” is listed more than once in groupby", gb)
 		}
 		seenGroupBy[gb] = true
 		if gb == GroupLevelColName {
-			return "", fmt.Errorf("cannot group by column “%s”: the name is reserved for the group level", gb)
+			return "", nil, fmt.Errorf("cannot group by column “%s”: the name is reserved for the group level", gb)
 		}
 	}
 	if _, taken := columnTypeMap[GroupLevelColName]; taken {
-		return "", fmt.Errorf("the dataset already has a column called “%s”, which the group level needs", GroupLevelColName)
+		return "", nil, fmt.Errorf("the dataset already has a column called “%s”, which the group level needs", GroupLevelColName)
 	}
 
 	// Internal columns the ORDER BY needs. They are projected away by the
@@ -188,7 +202,11 @@ func buildGroupByQuery(cfg *GroupByConfiguration, headers []string, columnTypeMa
 
 	aggregates, err := buildGroupByAggregates(cfg, headers, columnTypeMap, seenGroupBy, ridCol)
 	if err != nil {
-		return "", err
+		return "", nil, err
+	}
+	aggregateTypes := make(map[string]types.CellDataType, len(aggregates))
+	for _, agg := range aggregates {
+		aggregateTypes[agg.alias] = agg.resultType
 	}
 
 	var sb strings.Builder
@@ -299,7 +317,7 @@ func buildGroupByQuery(cfg *GroupByConfiguration, headers []string, columnTypeMa
 	sb.WriteString(", ")
 	sb.WriteString(quoteGroupByIdent(ridCol))
 
-	return sb.String(), nil
+	return sb.String(), aggregateTypes, nil
 }
 
 // groupByNumericMethods are the aggregation methods that only mean anything
@@ -382,7 +400,12 @@ func buildGroupByAggregates(cfg *GroupByConfiguration, headers []string, columnT
 			if _, exists := columnTypeMap[alias]; exists {
 				source = alias
 			}
-			aggregates = append(aggregates, &groupByAggregate{alias: alias, expr: expr, source: source})
+			aggregates = append(aggregates, &groupByAggregate{
+				alias:      alias,
+				expr:       expr,
+				source:     source,
+				resultType: v1AggregateResultType(sel.Method, columnTypeMap[sel.Columns[0]]),
+			})
 		}
 	}
 
@@ -391,11 +414,10 @@ func buildGroupByAggregates(cfg *GroupByConfiguration, headers []string, columnT
 
 // rewriteGroupByAgg replaces the aggregate expressions whose DuckDB spelling
 // does not compute what v1's aggregator computes. Everything not listed here is
-// left exactly as the AggregateOperator built it, and reaches DuckDB through the
-// macros in duckCompatMacros - sharing that builder is what keeps the two
-// operators agreeing on what a method means.
+// left exactly as v1's AggregateOperator built it, and reaches DuckDB through
+// the macros in duckCompatMacros.
 //
-// The four rewritten methods, and why each needs one (all measured against v1's
+// The four methods rewritten for their value, and why each needs one (all measured against v1's
 // aggregators in lmnqlbridge/operator):
 //
 //	first / last  DuckDB's take whichever row the hash aggregate happened to
@@ -419,12 +441,12 @@ func buildGroupByAggregates(cfg *GroupByConfiguration, headers []string, columnT
 //	              average is a truncating integer division. DuckDB's median()
 //	              interpolates and so disagrees on every even-sized group.
 //
-// mincol and maxcol are deliberately NOT rewritten, which is the one place this
-// operator does not reproduce v1. Both of v1's seed their accumulator at 0
-// instead of at the first value, so over all-negative input maxcol returns 0 and
-// over all-positive input mincol returns 0 - min(100,300) comes back as 0. That
-// is a bug, not a semantic, and duckdb_test.go's TestDuckMinColIsCorrect already
-// pins the corrected answer for the aggregate path; this follows it.
+// mincol and maxcol are only cast to v1's result type, a double. Their value
+// deliberately does NOT reproduce v1, which is the one place this operator
+// departs from it. Both of v1's seed their accumulator at 0 instead of at the
+// first value, so over all-negative input maxcol returns 0 and over
+// all-positive input mincol returns 0 - min(100,300) comes back as 0. That is a
+// bug, not a semantic, and AggregateOperator corrects it the same way.
 func rewriteGroupByAgg(expr string, sel *AggregateSelect, alias string, ridCol string, columnTypeMap map[string]types.CellDataType) string {
 	arg := quoteGroupByIdent(sel.Columns[0])
 	out := quoteGroupByIdent(alias)
@@ -440,6 +462,10 @@ func rewriteGroupByAgg(expr string, sel *AggregateSelect, alias string, ridCol s
 		return fmt.Sprintf("( sum(%s) / count(*) ) AS %s", arg, out)
 	case "median":
 		return fmt.Sprintf("%s AS %s", groupByMedianExpr(arg, columnTypeMap[sel.Columns[0]]), out)
+	case "mincol", "maxcol":
+		// v1 yields a double; DuckDB's min/max keep an integer column's type,
+		// which the result conversion would not widen on its own.
+		return fmt.Sprintf("CAST(%s(%s) AS DOUBLE) AS %s", map[string]string{"mincol": "min", "maxcol": "max"}[strings.ToLower(sel.Method)], arg, out)
 	}
 	return expr
 }
@@ -472,14 +498,52 @@ func groupByMedianExpr(arg string, colType types.CellDataType) string {
 	switch colType {
 	case types.IntType, types.LongType:
 		// v1 averages the two middles with Go integer division on int64, which
-		// truncates toward zero - (-7 + -4)/2 is -5, not -6.
-		even = fmt.Sprintf("CAST(trunc( ( %s + %s ) / 2.0 ) AS BIGINT)", lower, upper)
+		// truncates toward zero - (-7 + -4)/2 is -5, not -6. DuckDB's // on
+		// integers truncates the same way. The sum is taken in HUGEINT: in the
+		// column's own INTEGER two large middles overflow ("Overflow in
+		// addition of INT32"), and a float would round values past 2^53.
+		even = fmt.Sprintf("CAST( ( CAST(%s AS HUGEINT) + CAST(%s AS HUGEINT) ) // 2 AS BIGINT)", lower, upper)
 	case types.DoubleType:
 		even = fmt.Sprintf("( ( %s + %s ) / 2.0 )", lower, upper)
 	}
 
 	return fmt.Sprintf("CASE WHEN %s = 0 THEN NULL WHEN %s %% 2 = 1 THEN %s ELSE %s END",
 		n, n, upper, even)
+}
+
+// buildLiminaAggSelectStatement writes one select-list entry for an
+// aggregation method in the lmnqlbridge dialect - method(`col`, ...) AS `col`,
+// suffixed with index past the first - or nothing when the method is not a
+// registered lmnqlbridge aggregate. It is v1's AggregateOperator builder;
+// rewriteGroupByAgg replaces the expressions whose DuckDB spelling would not
+// compute what v1 does.
+func buildLiminaAggSelectStatement(selectAgg *AggregateSelect, index int) (string, error) {
+	var sb strings.Builder
+	method := strings.ToLower(selectAgg.Method)
+	allOps := lmnqlbridge.GetOperators()
+	for key, op := range allOps {
+		aggfn, hasAggFlag := op.(expr.AggFunc)
+		if hasAggFlag {
+			if aggfn.IsAgg() {
+				if key == method {
+					sb.WriteString(key)
+					sb.WriteString("(")
+					for i, col := range selectAgg.Columns {
+						sb.WriteString(fmt.Sprintf("`%s`", col))
+						if i != len(selectAgg.Columns)-1 {
+							sb.WriteString(",")
+						}
+					}
+					sb.WriteString(fmt.Sprintf(") AS `%s`", selectAgg.Columns[0]))
+					if index > 0 {
+						sb.WriteString(strconv.Itoa(index))
+					}
+				}
+			}
+		}
+	}
+
+	return sb.String(), nil
 }
 
 // uniqueGroupByPrefix returns a prefix no input column name starts with, so the

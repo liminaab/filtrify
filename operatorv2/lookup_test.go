@@ -174,11 +174,16 @@ func assertSameOutput(t *testing.T, v1 *types.DataSet, v2 *types.DataSetv2) {
 				t.Errorf("column %q row %d: v1 = %q, v2 = %q", v2Names[ci], ri, wantText, gotText)
 				continue
 			}
-			// a non-null cell should also carry the same type on both sides
+			// a non-null cell should also carry the same type on both sides -
+			// except that v1's filter widens IntType to LongType (it re-infers
+			// every column from the values that survived), so a right-side int
+			// column v1 ran a TargetDatasetFilter over comes back LongType. v2's
+			// filter keeps the input schema, so the column stays IntType, as it
+			// is when no filter runs at all.
 			if !wantNull {
 				v1Type := row.Columns[ci].CellValue.DataType
 				v2Type := conversion.FiltrifyType(arr.DataType())
-				if v1Type != v2Type {
+				if v1Type != v2Type && !(v1Type == types.LongType && v2Type == types.IntType) {
 					t.Errorf("column %q row %d: v1 type %v, v2 type %v",
 						v2Names[ci], ri, v1Type, v2Type)
 				}

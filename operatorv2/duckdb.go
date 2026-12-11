@@ -76,9 +76,10 @@ var duckCompatMacros = []string{
 }
 
 // executeSQLQueryDuck runs q against dataset in an in-process DuckDB instance
-// and returns the result as a new DataSetv2. It is the DuckDB counterpart of
-// executeSQLQuery: same contract, same query dialect (see translateToDuckSQL),
-// but the work happens in DuckDB rather than qlbridge.
+// and returns the result as a new DataSetv2. Queries are written in v1's
+// lmnqlbridge dialect and translated (see translateToDuckSQL); the qlbridge
+// engine v1 runs them on is kept as a test-only reference, executeSQLQuery in
+// qlbridge_reference_test.go, which duckdb_test.go holds this to.
 //
 // existingColumnTypeMap carries the input column types. A result column that
 // keeps its original name and that DuckDB computed in the same kind of type is
@@ -86,9 +87,9 @@ var duckCompatMacros = []string{
 // yields IntType rather than whatever width DuckDB happened to use. See
 // canonicalDuckResultType for the exact rule.
 //
-// Unlike executeSQLQuery this needs no global locking: every call gets its own
-// private in-memory database, so there is no shared schema registry to serialise
-// against.
+// Unlike the qlbridge engine this needs no global locking: every call gets its
+// own private in-memory database, so there is no shared schema registry to
+// serialise against.
 func executeSQLQueryDuck(q string, dataset *types.DataSetv2, existingColumnTypeMap map[string]types.CellDataType) (*types.DataSetv2, error) {
 	return executeSQLQueryDuckWith(q, dataset, existingColumnTypeMap, duckQueryOptions{})
 }
@@ -161,6 +162,16 @@ func executeSQLQueryDuckWith(q string, dataset *types.DataSetv2, existingColumnT
 	}
 	defer releaseView()
 
+	// DuckDB's session timezone defaults to the machine's, and it is what a
+	// TIMESTAMP WITH TIME ZONE is compared against or cast through. Every
+	// timestamp in this package is UTC - the conversion package stores them that
+	// way, and todatetime('...') literals are written in it - so the session is
+	// pinned to UTC; otherwise a filter on `ts = todatetime('2021-02-03
+	// 11:00:00')` matches nothing on a UTC+1 machine, and a 12:00:00 value cast
+	// through TIMESTAMP comes back 13:00:00.
+	if err := duckExec(ctx, ar, `SET TimeZone='UTC'`); err != nil {
+		return nil, err
+	}
 	for _, macro := range duckCompatMacros {
 		if err := duckExec(ctx, ar, macro); err != nil {
 			return nil, fmt.Errorf("could not register compatibility macro %q: %w", macro, err)
@@ -207,10 +218,6 @@ func duckExec(ctx context.Context, ar *duckdb.Arrow, stmt string) error {
 		// DDL returns a single "Count" row we have no use for.
 	}
 	return reader.Err()
-}
-
-func quoteDuckIdentifier(name string) string {
-	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
 // --- query translation -------------------------------------------------------

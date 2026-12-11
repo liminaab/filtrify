@@ -941,6 +941,50 @@ func TestGroupByResultTypes(t *testing.T) {
 	}
 }
 
+// TestGroupByAggregateTypesMatchV1 pins each aggregate column to the type v1's
+// aggregator gives it: a double for the numeric methods - also over an integer
+// column, where DuckDB's exact sum would otherwise come back int64 - and int64
+// for an integer median. v1 keeps the original rows' cells in their own type,
+// which a column cannot, so only the aggregated rows are compared.
+func TestGroupByAggregateTypesMatchV1(t *testing.T) {
+	for _, method := range []string{"sumx", "average", "median", "first", "last", "lmnagg", "mincol", "maxcol", "weighted_average"} {
+		for _, col := range []string{"qty", "val", "name"} {
+			if groupByNumericMethods[method] && col == "name" {
+				continue
+			}
+			t.Run(method+"("+col+")", func(t *testing.T) {
+				cols := []string{col}
+				if method == "weighted_average" {
+					cols = []string{col, "qty"}
+				}
+				outV1, outV2, errV1, errV2 := runGroupByBoth(t, groupByTestData, &GroupByConfiguration{
+					GroupBy: []string{"g1"},
+					Select:  []*AggregateSelect{{Columns: cols, Method: method}},
+				})
+				if errV1 != nil || errV2 != nil {
+					t.Fatalf("v1: %v, v2: %v", errV1, errV2)
+				}
+				var want types.CellDataType = types.NilType
+				for _, c := range outV1.Rows[0].Columns {
+					if c.ColumnName == col && c.CellValue != nil {
+						want = c.CellValue.DataType
+					}
+				}
+				if want == types.NilType {
+					// a null aggregate commits v1 to no type
+					return
+				}
+				got := conversion.FiltrifyType(outV2.GetColumn(col).DataType())
+				// v1 widens an int it hands back unchanged to LongType; v2 keeps
+				// IntType, as everywhere else.
+				if got != want && !(want == types.LongType && got == types.IntType) {
+					t.Errorf("v1 %s, v2 %s", want, got)
+				}
+			})
+		}
+	}
+}
+
 // TestGroupByMinMaxColAreCorrected covers mincol and maxcol, which are left out
 // of the parity sweep because v1 gets them wrong: both of its aggregators seed
 // the running value at 0 instead of at the first value they see, so mincol over

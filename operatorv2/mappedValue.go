@@ -1,4 +1,10 @@
+//go:build duckdb_arrow
+
 package operatorv2
+
+// The duckdb_arrow tag keeps a tagless build reporting only the guard in
+// duckdb_disabled.go: it runs through LookupOperator, and so through FilterOperator, which
+// only exists under the tag.
 
 import (
 	"encoding/json"

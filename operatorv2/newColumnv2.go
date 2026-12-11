@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/liminaab/filtrify/conversion"
 	"github.com/liminaab/filtrify/types"
 )
 
@@ -76,7 +75,7 @@ func (t *NewColumnOperatorv2) Transform(dataset *types.DataSetv2, config string,
 		return nil, errors.New("cannot add a column to a nil dataset")
 	}
 
-	headers, columnTypeMap := newColumnHeadersAndTypeMap(dataset)
+	headers, columnTypeMap := schemaHeadersAndTypeMap(dataset)
 
 	// let's check what is the name of the final result column
 	// we need to make sure it doesn't exist in our dataset
@@ -123,7 +122,7 @@ func (t *NewColumnOperatorv2) buildQuery(typedConfig *NewColumnConfiguration, he
 			return "", err
 		}
 
-		sb.WriteString(quotedNewColumnList(headers))
+		sb.WriteString(quotedColumnList(headers))
 
 		// splitAggs allows exactly one statement and routes that one whole
 		// statement into either bucket, so these two branches are exclusive -
@@ -167,7 +166,7 @@ func (t *NewColumnOperatorv2) buildQuery(typedConfig *NewColumnConfiguration, he
 			}
 			sb.WriteString(wrapNewColumnResult(translated))
 		} else {
-			sb.WriteString(quotedNewColumnList(headers))
+			sb.WriteString(quotedColumnList(headers))
 		}
 	}
 
@@ -182,35 +181,6 @@ func (t *NewColumnOperatorv2) buildQuery(typedConfig *NewColumnConfiguration, he
 	}
 
 	return sb.String(), nil
-}
-
-// newColumnHeadersAndTypeMap reads the dataset's columns and their types.
-//
-// It is extractHeadersAndTypeMap except for an empty table: that one returns no
-// headers at all when there are no rows, which would leave this operator
-// building `SELECT , <statement> FROM ext` - a syntax error rather than an empty
-// result. The column names and types live in the schema and are just as
-// available with zero rows, so they are read from there.
-//
-// Transformv2 returns an empty dataset before reaching any operator, so this
-// only matters to a caller invoking the operator directly.
-func newColumnHeadersAndTypeMap(dataset *types.DataSetv2) ([]string, map[string]types.CellDataType) {
-	cols := make([]string, dataset.NumCols())
-	columnTypeMap := make(map[string]types.CellDataType, dataset.NumCols())
-	for i := range dataset.NumCols() {
-		col := dataset.Column(int(i))
-		cols[i] = col.Name()
-		columnTypeMap[col.Name()] = conversion.FiltrifyType(col.DataType())
-	}
-	return cols, columnTypeMap
-}
-
-func quotedNewColumnList(names []string) string {
-	quoted := make([]string, len(names))
-	for i, n := range names {
-		quoted[i] = quoteDuckIdentifier(n)
-	}
-	return strings.Join(quoted, ",")
 }
 
 func (t *NewColumnOperatorv2) buildConfiguration(config string) (*NewColumnConfiguration, error) {

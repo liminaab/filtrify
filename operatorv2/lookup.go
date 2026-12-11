@@ -1,4 +1,10 @@
+//go:build duckdb_arrow
+
 package operatorv2
+
+// The duckdb_arrow tag keeps a tagless build reporting only the guard in
+// duckdb_disabled.go: a target dataset filter runs through FilterOperator, which
+// only exists under the tag.
 
 import (
 	"encoding/json"
@@ -35,39 +41,6 @@ type LookupConfiguration struct {
 	RemoveRightDatasetPrefix bool                    `json:"removeRightDatasetPrefix"`
 	SelectedColumns          []string                `json:"selectedColumns"`
 	TargetDatasetFilters     map[string]LookupFilter `json:"targetDatasetFilters"`
-}
-
-// flatColumn gives random access to a chunked column by absolute row index.
-// A table built by one of the operators normally holds a single chunk, but
-// nothing guarantees that, so every read goes through here.
-type flatColumn struct {
-	chunks []arrow.Array
-	starts []int64
-}
-
-func newFlatColumn(col *arrow.Column) *flatColumn {
-	chunks := col.Data().Chunks()
-	starts := make([]int64, len(chunks))
-	var offset int64
-	for i, c := range chunks {
-		starts[i] = offset
-		offset += int64(c.Len())
-	}
-	return &flatColumn{chunks: chunks, starts: starts}
-}
-
-func (f *flatColumn) at(row int64) (arrow.Array, int, bool) {
-	for i := len(f.chunks) - 1; i >= 0; i-- {
-		if row < f.starts[i] {
-			continue
-		}
-		idx := int(row - f.starts[i])
-		if idx >= f.chunks[i].Len() {
-			return nil, 0, false
-		}
-		return f.chunks[i], idx, true
-	}
-	return nil, 0, false
 }
 
 // appendArrayValue copies slot i of arr into b. Both must have the same type -
