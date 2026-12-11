@@ -92,11 +92,14 @@ func InjectOperatorv2(operatorCode types.TransformationOperatorType, operator ty
 	injectedOperatorsv2[operatorCode] = operator
 }
 
-/*
-func InjectSQLFunction(key string, op expr.CustomFunc) {
-	lmnqlbridge.InjectFunction(key, op)
+// InjectSQLFunctionv2 makes a Go function callable by name from the NewColumn
+// statements Transformv2 runs - the v2 counterpart of InjectSQLFunction, which
+// injects a qlbridge function into v1. It is registered with DuckDB as a scalar
+// UDF (duckdb-go's RegisterScalarUDF) on every connection a NewColumn query
+// opens. See operatorv2.SQLFunction for how arguments and the result are typed.
+func InjectSQLFunctionv2(name string, f operatorv2.SQLFunction) error {
+	return operatorv2.RegisterSQLFunction(name, f)
 }
-*/
 
 // Transformv2 applies transformations to dataset in order and returns the
 // result, which the caller owns and must Release - including when it is the

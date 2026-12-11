@@ -4,6 +4,7 @@ package operatorv2
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"fmt"
@@ -110,6 +111,10 @@ type duckQueryOptions struct {
 	// translateToDuckSQL. An operator that has already translated its own
 	// statement sets this so the shared rewrites do not run over it twice.
 	skipTranslation bool
+
+	// withSQLFunctions registers the functions added with RegisterSQLFunction,
+	// for a query whose statement a user wrote and so may call them.
+	withSQLFunctions bool
 }
 
 func executeSQLQueryDuckWith(q string, dataset *types.DataSetv2, existingColumnTypeMap map[string]types.CellDataType, opts duckQueryOptions) (*types.DataSetv2, error) {
@@ -135,19 +140,43 @@ func executeSQLQueryDuckWith(q string, dataset *types.DataSetv2, existingColumnT
 	if err != nil {
 		return nil, err
 	}
-	defer connector.Close()
+	// DB.Close also closes the connector, which is an io.Closer.
+	db := sql.OpenDB(connector)
+	defer db.Close()
 
 	ctx := context.Background()
-	conn, err := connector.Connect(ctx)
+	conn, err := db.Conn(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
 
-	driverConn, ok := conn.(driver.Conn)
-	if !ok {
-		return nil, errors.New("duckdb connection does not implement driver.Conn")
+	// Functions registered with RegisterSQLFunction are scalar UDFs, which
+	// duckdb-go registers per connection, and only on a database/sql one -
+	// hence the *sql.Conn rather than a bare driver connection.
+	if opts.withSQLFunctions {
+		if err := registerSQLFunctions(conn); err != nil {
+			return nil, err
+		}
 	}
+
+	var out *types.DataSetv2
+	err = conn.Raw(func(raw any) error {
+		driverConn, ok := raw.(driver.Conn)
+		if !ok {
+			return errors.New("duckdb connection does not implement driver.Conn")
+		}
+		out, err = queryDuckArrow(ctx, driverConn, translated, dataset, existingColumnTypeMap, opts)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// queryDuckArrow runs q on conn over dataset, registered as an Arrow view.
+func queryDuckArrow(ctx context.Context, driverConn driver.Conn, q string, dataset *types.DataSetv2, existingColumnTypeMap map[string]types.CellDataType, opts duckQueryOptions) (*types.DataSetv2, error) {
 	ar, err := duckdb.NewArrowFromConn(driverConn)
 	if err != nil {
 		return nil, err
@@ -196,7 +225,7 @@ func executeSQLQueryDuckWith(q string, dataset *types.DataSetv2, existingColumnT
 		return nil, err
 	}
 
-	result, err := ar.QueryContext(ctx, translated)
+	result, err := ar.QueryContext(ctx, q)
 	if err != nil {
 		return nil, err
 	}

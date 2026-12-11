@@ -225,52 +225,106 @@ Not leaks, by design: DuckDB's own memory lives in C, per query, and is freed
 by the deferred connector/connection/view/reader closes in
 `executeSQLQueryDuckWith`; results are copied into `types.Allocator` builders.
 
-## Phase 4 — SQL function injection for v2
+## Phase 4 — SQL function injection for v2 ✅ (2026-12-11)
 
-v1: `InjectSQLFunction(key, expr.CustomFunc)` registers a qlbridge function.
-v2: commented out (`transformerv2.go:96-100`). Worse, v1's hook still feeds
-`lmnqlbridge.GetOperators()`, which v2's `hasAggCall`
-(`newColumn_helpers.go:41`) reads, so an injected v1 aggregate gets routed to
-v2's aggregate path and then fails in DuckDB.
+**Mechanism: DuckDB's official scalar UDF API** — duckdb-go's
+`RegisterScalarUDF` (the Go binding of the C API's
+`duckdb_create_scalar_function`; duckdb-go is the DuckDB org's official Go
+client). SQL macros remain the official route for SQL-expressible functions
+(used for the lmnqlbridge/qlbridge vocabulary); a Go UDF is needed for
+functions that call Go code, like PLUSBUSDAYS (calendar manager).
 
-duckdb-go v2.10506.0 supports Go **scalar** UDFs (`duckdb.RegisterScalarUDF`,
-needs a `*sql.Conn`) but has **no Go aggregate UDF API**. So:
+- [x] **API**: `filtrify.InjectSQLFunctionv2(name, operatorv2.SQLFunction)`
+      (also `operatorv2.RegisterSQLFunction` / `UnregisterSQLFunction`).
+      `SQLFunction{Args []CellDataType, Result CellDataType, Fn func([]any) (any, error), CallOnNull bool}`;
+      `types.NilType` argument = DuckDB `ANY` (e.g. date *or* timestamp).
+      Args arrive as plain Go values (int32/int64/float64/bool/string/time.Time;
+      decimals/HUGEINT/narrow ints normalised); return nil for null; an error
+      fails the statement. Default null handling = null in → null out (what a
+      v1 function returning "not ok" amounts to).
+- [x] **Registration**: global registry (RWMutex), names case-insensitive.
+      Rejected at registration: lmnqlbridge/qlbridge names, `lmnfn_` prefix,
+      DuckDB built-ins, invalid names, nil Fn, NilType result — checked on a
+      scratch DuckDB connection so errors surface at start-up, not per query.
+- [x] **Execution**: `executeSQLQueryDuckWith` now opens
+      `sql.OpenDB(connector)` + one `*sql.Conn` (UDFs are per connection and
+      duckdb-go registers them on a `*sql.Conn`), registers the functions for
+      NewColumn queries (`withSQLFunctions`), and runs the Arrow query inside
+      `conn.Raw`. Marked volatile so DuckDB never folds a call ahead of time.
+- [x] **Tests**: `operatorv2/sqlfunctions_test.go` — PLUSBUSDAYS ported both as
+      the v1 qlbridge function and as a v2 SQLFunction over the same fake
+      calendar, 11 statements compared v1 vs v2 (values + type), date column,
+      null/CallOnNull/nil result/error/arity/unregister/re-register, name
+      rejections, concurrency with registration racing queries (`-race` clean).
+      `transformerv2_sqlfunction_test.go` — through `Transformv2`.
+- [ ] **Not covered**: aggregate UDFs (duckdb-go has no Go aggregate API; v1
+      services inject none). Injected functions are NewColumn-only, as in
+      practice in v1 (Filter/GroupBy builders never call user functions).
 
-- [ ] **4.1 API** in `transformerv2.go` (backed by a registry in `operatorv2`):
-      ```go
-      // SQL macro: works for scalar and aggregate functions.
-      InjectSQLMacrov2(name string, params []string, body string, isAgg bool) error
-      // Go scalar function.
-      InjectScalarFunctionv2(name string, f duckdb.ScalarFunc) error
-      ```
-      Registry: map guarded by `sync.RWMutex`; reject names that collide with
-      builtin lmnqlbridge names, `lmnfn_` prefix, or existing entries.
-- [ ] **4.2 Register per query** in `executeSQLQueryDuckWith`, after
-      `duckCompatMacros`/`extraMacros`. Scalar UDFs need a `*sql.Conn`: switch
-      from `connector.Connect` to `sql.OpenDB(connector)` + `db.Conn(ctx)`,
-      register UDFs on it, then get the `driver.Conn` for
-      `duckdb.NewArrowFromConn` via `conn.Raw(...)`. Verify the Arrow handle
-      remains valid outside the `Raw` callback; if not, run the whole query
-      inside it.
-- [ ] **4.3 NewColumn integration**: `hasAggCall` must consult the v2 registry
-      (`isAgg`) instead of `lmnqlbridge.GetOperators()`.
-      `rewriteNewColumnFuncNames` leaves unknown names alone, so injected
-      functions pass through to DuckDB untouched — add a test that confirms it.
-- [ ] **4.3b Aggregate / GroupBy methods**: in v1 any injected aggregate
-      function is a valid `method` (v1 looks methods up in the qlbridge
-      registry). v2 Aggregate now has a fixed method list (`aggregateExpr`) and
-      GroupBy still checks the qlbridge registry
-      (`buildLiminaAggSelectStatement`). Both must accept registered v2
-      aggregate macros, and then the qlbridge lookup can go.
-- [ ] **4.4 Migration for existing consumers**: find which functions the
-      consuming application injects today via `InjectSQLFunction`, and port each
-      to a macro or Go scalar UDF. Aggregates must become macros.
-- [ ] **4.5 Tests**: injected scalar macro, injected aggregate macro (both in
-      plain NewColumn and with GroupBy), Go scalar UDF, name-collision errors,
-      concurrent use while registering.
-- [ ] Once done, drop the last qlbridge dependency from `operatorv2`.
+### Port for the services (importmanager / exportmanager)
 
----
+Replace `filtrify.InjectSQLFunction("plusbusdays", &PlusBusdays{})` with (or
+add next to it, while v1 is still in use):
+
+```go
+filtrify.InjectSQLFunctionv2("plusbusdays", operatorv2.SQLFunction{
+	// date or timestamp column (or text), any number, calendar id or name
+	Args:   []types.CellDataType{types.NilType, types.NilType, types.StringType},
+	Result: types.TimestampType,
+	Fn: func(args []any) (any, error) {
+		if calendarManager == nil {
+			return nil, nil
+		}
+		var start time.Time
+		switch v := args[0].(type) {
+		case time.Time:
+			start = v
+		case string:
+			t, err := dateparse.ParseAny(v)
+			if err != nil {
+				return nil, nil
+			}
+			start = t
+		default:
+			return nil, nil
+		}
+		var days int
+		switch v := args[1].(type) {
+		case int32:
+			days = int(v)
+		case int64:
+			days = int(v)
+		case float64:
+			days = int(v)
+		default:
+			return nil, nil
+		}
+		ctx := context.Background()
+		cal, err := calendarManager.GetCalendar(ctx, args[2].(string))
+		if err != nil {
+			if cal, err = calendarManager.GetCalendarByName(ctx, args[2].(string)); err != nil {
+				return nil, nil
+			}
+		}
+		if days < 0 {
+			t, err := cal.GetPreviousBusinessDate(ctx, start, -days)
+			if err != nil {
+				return nil, nil
+			}
+			return t, nil
+		}
+		t, err := cal.GetFollowingBusinessDate(ctx, start, days)
+		if err != nil {
+			return nil, nil
+		}
+		return t, nil
+	},
+})
+```
+
+Note: `InjectSQLFunctionv2` returns an error (unlike v1) — check it at
+start-up; it must run in `main` after `SetCalendarManager`, or keep the
+`init()` (the closure reads `calendarManager` at call time).
 
 ## Phase 5 — Backlog (other audit findings, not yet scheduled)
 
@@ -314,6 +368,7 @@ Record decisions and finished work here (date — what — where).
 
 - 2026-12-11 — Plan written from the v1/v2 operator audit. Objectify dropped from v2 scope.
 - 2026-12-11 — User decision: operators must stay v1 compatible (results, types, config).
+- 2026-12-11 — Phase 4 done: Go scalar UDF injection via duckdb-go RegisterScalarUDF (filtrify.InjectSQLFunctionv2); PLUSBUSDAYS port verified against v1.
 - 2026-12-11 — Phase 3 done: types.Allocator, ownership contract + Share(), leaks fixed in Remove/Rename/Lookup/MappedValue/Sort (arrow-go sort scratch-buffer bug worked around), Transformv2 releases intermediates; checked-allocator tests. Remove/Rename now match v1 (missing ignored, single-pass rename).
 - 2026-12-11 — Phase 2 done: NewColumn v1 compatibility (identifiers, null-on-bad-value, integer division, IFEL, "strings", qlbridge builtins, aliases/naming). Batching removed by user. GroupBy sumx/average of all-null now 0 like v1.
 - 2026-12-11 — Phase 1 done: Filter and Aggregate on DuckDB, differential tests vs v1, qlbridge path test-only. Open: mincol/maxcol, GroupBy-on-text.

@@ -110,8 +110,9 @@ func (t *NewColumnOperatorv2) Transform(dataset *types.DataSetv2, config string,
 	// translateNewColumnStatement for what it does differently from
 	// translateToDuckSQL.
 	return executeSQLQueryDuckWith(query, dataset, columnTypeMap, duckQueryOptions{
-		extraMacros:     newColumnv2Macros,
-		skipTranslation: true,
+		extraMacros:      newColumnv2Macros,
+		skipTranslation:  true,
+		withSQLFunctions: true,
 	})
 }
 
