@@ -15,24 +15,23 @@ type RenameColumnConfiguration struct {
 	Columns map[string]string `json:"columns"`
 }
 
+// Transform renames columns in one pass over the original names, as v1 does:
+// every rename looks up the column's name before any rename happened, so a swap
+// (a→b, b→a) and a chain (a→b, b→c) both mean the same thing whatever order the
+// configuration's map is read in, and a name the dataset does not have is
+// nothing to rename. Like v1, a rename onto the name of a column that is kept
+// as it is leaves two columns of that name.
 func (t *RenameColumnOperator) Transform(dataset *types.DataSetv2, config string, _ map[string]*types.DataSetv2) (*types.DataSetv2, error) {
 	typedConfig, err := t.buildConfiguration(config)
 	if err != nil {
 		return nil, err
 	}
-	// Each RenameColumn builds a new table, so every one but the last is an
-	// intermediate this function owns and has to give back. The caller's
-	// dataset is never released here.
-	result := dataset.Share()
-	for oldColName, newColName := range typedConfig.Columns {
-		next, err := result.RenameColumn(oldColName, newColName)
-		result.Release()
-		if err != nil {
-			return nil, err
+	return rebuildColumns(dataset, func(name string) (string, bool) {
+		if newName, ok := typedConfig.Columns[name]; ok {
+			return newName, true
 		}
-		result = next
-	}
-	return result, nil
+		return name, true
+	}), nil
 }
 
 func (t *RenameColumnOperator) buildConfiguration(config string) (*RenameColumnConfiguration, error) {

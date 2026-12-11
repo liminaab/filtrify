@@ -194,3 +194,35 @@ func (f *flatColumn) at(row int64) (arrow.Array, int, bool) {
 func quoteDuckIdentifier(name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
+
+// rebuildColumns returns a new dataset with dataset's columns in their order,
+// each one kept or dropped and named as column says, sharing the column data
+// rather than copying it. dataset itself is left as it is, and the result is
+// the caller's to release.
+func rebuildColumns(dataset *types.DataSetv2, column func(name string) (newName string, keep bool)) *types.DataSetv2 {
+	cols := make([]arrow.Column, 0, dataset.NumCols())
+	// NewTable takes its own references, so ours go back once it has them
+	defer func() {
+		for i := range cols {
+			cols[i].Release()
+		}
+	}()
+
+	fields := make([]arrow.Field, 0, dataset.NumCols())
+	for i := range dataset.NumCols() {
+		col := dataset.Column(int(i))
+		newName, keep := column(col.Name())
+		if !keep {
+			continue
+		}
+		field := col.Field()
+		field.Name = newName
+		// NewColumn retains the chunked data
+		cols = append(cols, *arrow.NewColumn(field, col.Data()))
+		fields = append(fields, field)
+	}
+
+	metadata := dataset.Schema().Metadata()
+	schema := arrow.NewSchema(fields, &metadata)
+	return &types.DataSetv2{Table: array.NewTable(schema, cols, dataset.NumRows())}
+}

@@ -42,7 +42,7 @@ func TestTransformv2DoesNotLeak(t *testing.T) {
 		"group by pipeline":   {steps: []*types.TransformationStep{pipeline[1], step(types.GroupBy, `{"groupby":["Instrument Type"],"select":[{"columns":["Double"],"method":"sumx"}]}`)}},
 		"no steps":            {steps: nil},
 		"empty dataset":       {steps: pipeline, empty: true},
-		"failing step midway": {steps: append(append([]*types.TransformationStep{}, pipeline[:4]...), step(types.RemoveColumn, `{"columns":["nope"]}`)), wantErr: true},
+		"failing step midway": {steps: append(append([]*types.TransformationStep{}, pipeline[:4]...), step(types.NewColumn, "{\"statement\": \"`Quantity` AS `Quantity`\"}")), wantErr: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			mem := memory.NewCheckedAllocator(memory.NewGoAllocator())

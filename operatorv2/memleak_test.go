@@ -152,8 +152,9 @@ func leakCases(t *testing.T) []leakCase {
 		{name: "cumulative sum over text", op: &CumulativeSumOperator{}, config: `{"column":"Instrument name","newColumnName":"cs"}`},
 		{name: "cumulative sum error", op: &CumulativeSumOperator{}, config: `{"column":"Quantity","newColumnName":"Quantity"}`, wantErr: true},
 		{name: "change column type error", op: &ChangeColumnTypeOperator{}, config: `{"columns":{"Instrument name":{"targetType":5},"Quantity":{"targetType":7}}}`, wantErr: true},
-		{name: "rename error midway", op: &RenameColumnOperator{}, config: `{"columns":{"Quantity":"Qty","nope":"x"}}`, wantErr: true},
-		{name: "remove error midway", op: &RemoveColumnOperator{}, config: `{"columns":["Quantity","nope"]}`, wantErr: true},
+		{name: "rename a missing column", op: &RenameColumnOperator{}, config: `{"columns":{"Quantity":"Qty","nope":"x"}}`},
+		{name: "remove a missing column", op: &RemoveColumnOperator{}, config: `{"columns":["Quantity","nope"]}`},
+		{name: "remove every column", op: &RemoveColumnOperator{}, config: `{"columns":["Instrument name","Instrument Type","Quantity","Market Value (Base)","Exposure %","Maturity Date","EU Sanction listed","Active From"]}`},
 		{name: "groupby error", op: &GroupByOperator{}, config: `{"groupby":["nope"]}`, wantErr: true},
 		{name: "aggregate error", op: &AggregateOperator{}, config: `{"groupby":["Instrument Type"],"select":[{"columns":["Quantity"],"method":"bogus"}]}`, wantErr: true},
 

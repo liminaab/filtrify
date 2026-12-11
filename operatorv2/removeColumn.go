@@ -15,20 +15,17 @@ type RemoveColumnConfiguration struct {
 	Columns []string `json:"columns"`
 }
 
+// TransformWithConfig drops every column whose name is listed, in one pass
+// over the columns, as v1 does: a listed name the dataset does not have, or one
+// listed twice, is simply nothing to drop.
 func (t *RemoveColumnOperator) TransformWithConfig(dataset *types.DataSetv2, typedConfig *RemoveColumnConfiguration, _ map[string]*types.DataSetv2) (*types.DataSetv2, error) {
-	// Each RemoveColumn builds a new table, so every one but the last is an
-	// intermediate this function owns and has to give back. The caller's
-	// dataset is never released here.
-	result := dataset.Share()
+	remove := make(map[string]bool, len(typedConfig.Columns))
 	for _, c := range typedConfig.Columns {
-		next, err := result.RemoveColumn(c)
-		result.Release()
-		if err != nil {
-			return nil, err
-		}
-		result = next
+		remove[c] = true
 	}
-	return result, nil
+	return rebuildColumns(dataset, func(name string) (string, bool) {
+		return name, !remove[name]
+	}), nil
 }
 
 func (t *RemoveColumnOperator) Transform(dataset *types.DataSetv2, config string, _ map[string]*types.DataSetv2) (*types.DataSetv2, error) {

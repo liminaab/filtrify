@@ -203,11 +203,14 @@ on a refcount going below zero) — both clean over the whole suite.
     buffers. Sort now runs SortIndices on the Go allocator (garbage, GC'd) and
     `Take` on `types.Allocator`, instead of `compute.SortTable`, which also
     ignored the library allocator entirely.
-- [ ] **3.5 RenameColumn in one pass** (swaps `a→b, b→a`, deterministic
-      chains) — not done; behaviour change, decide with 3.6.
-- [ ] **3.6 Strictness** (Remove/Rename error on a missing column, v1 ignores)
-      — not done; with the "v1 compatible" directive the answer is probably
-      "match v1", confirm.
+- [x] **3.5 / 3.6 RemoveColumn and RenameColumn match v1** (user decision):
+      one pass over the columns (`rebuildColumns`, sharing column data).
+      Missing or repeated names are ignored; renames all read the original
+      names, so swaps and chains work and no longer depend on Go map order; a
+      rename onto a kept column's name leaves two columns of that name, as v1.
+      Pinned by `operatorv2/columnshape_test.go` (v1 vs v2, names, order and
+      values). The strict `DataSetv2.RemoveColumn` / `RenameColumn` methods are
+      unchanged - other operators rely on their errors.
 - [x] **3.7 Injectable allocator**: `types.Allocator` (default
       `memory.DefaultAllocator`) used by every builder in `types/`,
       `conversion/`, `operatorv2/` and by Sort's Take.
@@ -311,6 +314,6 @@ Record decisions and finished work here (date — what — where).
 
 - 2026-12-11 — Plan written from the v1/v2 operator audit. Objectify dropped from v2 scope.
 - 2026-12-11 — User decision: operators must stay v1 compatible (results, types, config).
-- 2026-12-11 — Phase 3 done: types.Allocator, ownership contract + Share(), leaks fixed in Remove/Rename/Lookup/MappedValue/Sort (arrow-go sort scratch-buffer bug worked around), Transformv2 releases intermediates; checked-allocator tests. 3.5/3.6 open.
+- 2026-12-11 — Phase 3 done: types.Allocator, ownership contract + Share(), leaks fixed in Remove/Rename/Lookup/MappedValue/Sort (arrow-go sort scratch-buffer bug worked around), Transformv2 releases intermediates; checked-allocator tests. Remove/Rename now match v1 (missing ignored, single-pass rename).
 - 2026-12-11 — Phase 2 done: NewColumn v1 compatibility (identifiers, null-on-bad-value, integer division, IFEL, "strings", qlbridge builtins, aliases/naming). Batching removed by user. GroupBy sumx/average of all-null now 0 like v1.
 - 2026-12-11 — Phase 1 done: Filter and Aggregate on DuckDB, differential tests vs v1, qlbridge path test-only. Open: mincol/maxcol, GroupBy-on-text.
