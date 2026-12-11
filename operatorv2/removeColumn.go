@@ -16,14 +16,19 @@ type RemoveColumnConfiguration struct {
 }
 
 func (t *RemoveColumnOperator) TransformWithConfig(dataset *types.DataSetv2, typedConfig *RemoveColumnConfiguration, _ map[string]*types.DataSetv2) (*types.DataSetv2, error) {
-	var err error
+	// Each RemoveColumn builds a new table, so every one but the last is an
+	// intermediate this function owns and has to give back. The caller's
+	// dataset is never released here.
+	result := dataset.Share()
 	for _, c := range typedConfig.Columns {
-		dataset, err = dataset.RemoveColumn(c)
+		next, err := result.RemoveColumn(c)
+		result.Release()
 		if err != nil {
 			return nil, err
 		}
+		result = next
 	}
-	return dataset, nil
+	return result, nil
 }
 
 func (t *RemoveColumnOperator) Transform(dataset *types.DataSetv2, config string, _ map[string]*types.DataSetv2) (*types.DataSetv2, error) {

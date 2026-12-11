@@ -7,6 +7,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/compute"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 	_ "github.com/araddon/qlbridge/qlbdriver"
 	"github.com/liminaab/filtrify/types"
 )
@@ -81,7 +82,7 @@ func (t *SortOperator) Transform(dataset *types.DataSetv2, config string, _ map[
 	if dataset.NumRows() < 1 || dataset.NumCols() < 1 {
 		// nothing to reorder - and arrow's comparator rejects a column with no
 		// chunks behind it, which is what an empty table hands it
-		return dataset, nil
+		return dataset.Share(), nil
 	}
 
 	// Keys that cannot order anything are dropped rather than passed down:
@@ -107,17 +108,37 @@ func (t *SortOperator) Transform(dataset *types.DataSetv2, config string, _ map[
 
 	if len(keys) == 0 {
 		// every key ties on every row, so the rows stay as they are
-		return dataset, nil
+		return dataset.Share(), nil
 	}
 
 	// SortTable sorts the indices and takes the whole table by them, keeping the
 	// schema - and with it every column's name, type and metadata. The receiver
 	// is left untouched, as with the other v2 operators, and the table handed
 	// back owns its own references.
-	sorted, err := compute.SortTable(context.Background(), dataset.Table, keys)
+	//
+	// This is compute.SortTable written out in its two steps, so that each can
+	// get its own allocator. Arrow's sort_indices kernel allocates scratch
+	// buffers it never releases (kernels.SortIndices, arrow-go v18.8.0, for a
+	// key column with nulls or more than one chunk), so the indices are computed
+	// on the Go allocator, where that is garbage the GC reclaims rather than a
+	// leak in whatever types.Allocator is. The sorted table, which the caller
+	// keeps, comes from types.Allocator.
+	table := compute.NewDatumWithoutOwning(dataset.Table)
+	indices, err := compute.SortIndices(compute.WithAllocator(context.Background(), memory.DefaultAllocator),
+		table, compute.SortOptions(keys))
 	if err != nil {
 		return nil, err
 	}
+	defer indices.Release()
+
+	taken, err := compute.Take(compute.WithAllocator(context.Background(), types.Allocator),
+		*compute.DefaultTakeOptions(), table, indices)
+	if err != nil {
+		return nil, err
+	}
+	defer taken.Release()
+	sorted := taken.(*compute.TableDatum).Value
+	sorted.Retain()
 
 	return &types.DataSetv2{Table: sorted}, nil
 }

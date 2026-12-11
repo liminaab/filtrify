@@ -14,7 +14,6 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
-	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/araddon/dateparse"
 	duckdb "github.com/duckdb/duckdb-go/v2"
 	"github.com/liminaab/filtrify/conversion"
@@ -548,7 +547,7 @@ func duckResultToDataSet(reader array.RecordReader, existingColumnTypeMap map[st
 	}
 
 	dataSchema := arrow.NewSchema(fields, nil)
-	rowBuilder := array.NewRecordBuilder(memory.DefaultAllocator, dataSchema)
+	rowBuilder := array.NewRecordBuilder(types.Allocator, dataSchema)
 	defer rowBuilder.Release()
 
 	for reader.Next() {

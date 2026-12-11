@@ -10,7 +10,6 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
-	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/liminaab/filtrify/types"
 )
 
@@ -195,7 +194,7 @@ func MigrateToV2(dataset *types.DataSet) (*types.DataSetv2, error) {
 	}
 
 	dataSchema := arrow.NewSchema(fields, nil)
-	rowBuilder := array.NewRecordBuilder(memory.DefaultAllocator, dataSchema)
+	rowBuilder := array.NewRecordBuilder(types.Allocator, dataSchema)
 	defer rowBuilder.Release()
 	rowBuilder.Reserve(len(dataset.Rows))
 
@@ -420,7 +419,7 @@ func ConvertToTypedDatav2(rawData [][]string, firstLineIsHeader bool, convertDat
 	}
 
 	dataSchema := arrow.NewSchema(fields, nil)
-	rowBuilder := array.NewRecordBuilder(memory.DefaultAllocator, dataSchema)
+	rowBuilder := array.NewRecordBuilder(types.Allocator, dataSchema)
 	defer rowBuilder.Release()
 	rowBuilder.Reserve(len(data))
 

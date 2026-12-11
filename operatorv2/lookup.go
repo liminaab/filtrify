@@ -16,7 +16,6 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
-	"github.com/apache/arrow-go/v18/arrow/memory"
 	_ "github.com/araddon/qlbridge/qlbdriver"
 	"github.com/liminaab/filtrify/types"
 )
@@ -254,7 +253,7 @@ func (t *LookupOperator) canonicalCellText(arr arrow.Array, i int) (string, bool
 // owned reference - the caller releases it.
 func gatherRows(src *arrow.Column, field arrow.Field, rows []int64) (*arrow.Column, error) {
 	flat := newFlatColumn(src)
-	builder := array.NewBuilder(memory.DefaultAllocator, src.DataType())
+	builder := array.NewBuilder(types.Allocator, src.DataType())
 	defer builder.Release()
 	builder.Reserve(len(rows))
 
@@ -296,7 +295,7 @@ func (t *LookupOperator) gatherColumn(src *arrow.Column, name string, matches []
 // the columns an invalid configuration promised but never produced, mirroring
 // the "column_%d" filler the row based implementation left behind.
 func placeholderColumn(name string, rows int64) *arrow.Column {
-	builder := array.NewNullBuilder(memory.DefaultAllocator)
+	builder := array.NewNullBuilder(types.Allocator)
 	defer builder.Release()
 	for range rows {
 		builder.AppendNull()
@@ -314,7 +313,7 @@ func (t *LookupOperator) mergeSets(left *types.DataSetv2, right *types.DataSetv2
 	if right.NumRows() == 0 {
 		// no data on right - we can't merge it
 		// TODO maybe create empty columns for right?
-		return left, nil
+		return left.Share(), nil
 	}
 
 	rightNames := make([]string, len(config.Columns))
@@ -441,7 +440,7 @@ func (t *LookupOperator) Transform(dataset *types.DataSetv2, config string, othe
 	tds := otherSets[typedConfig.TargetDataset]
 
 	if tds.NumRows() < 1 || dataset.NumRows() < 1 {
-		return dataset, nil
+		return dataset.Share(), nil
 	}
 
 	// let's check if columns exist
@@ -459,18 +458,23 @@ func (t *LookupOperator) Transform(dataset *types.DataSetv2, config string, othe
 		}
 	}
 
-	filteredSet := tds
+	// Before merging, the target dataset is narrowed by each of its filters.
+	// Every filter returns a new table, which - like the reference taken on
+	// tds itself - is this function's to release; tds stays the caller's.
+	filteredSet := tds.Share()
+	defer func() { filteredSet.Release() }()
 	if len(typedConfig.TargetDatasetFilters) > 0 {
 		filterOp := &FilterOperator{}
-		// before merging the data - let's do a filter for the target dataset if it exists
 		for _, filter := range typedConfig.TargetDatasetFilters {
 			if len(filter.Filter) == 0 {
 				continue
 			}
-			filteredSet, err = filterOp.Transform(filteredSet, filter.Filter, nil)
+			next, err := filterOp.Transform(filteredSet, filter.Filter, nil)
 			if err != nil {
 				return nil, err
 			}
+			filteredSet.Release()
+			filteredSet = next
 		}
 	}
 

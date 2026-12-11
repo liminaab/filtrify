@@ -100,7 +100,7 @@ func (t *GroupByOperator) Transform(dataset *types.DataSetv2, config string, _ m
 	// reaching any operator - so there is no v1 behaviour to match here; handing
 	// the input back is what the other v2 operators do (see SortOperator).
 	if dataset.NumRows() == 0 {
-		return dataset, nil
+		return dataset.Share(), nil
 	}
 
 	headers, columnTypeMap := extractHeadersAndTypeMap(dataset)

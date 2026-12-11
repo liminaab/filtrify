@@ -48,6 +48,15 @@ func (t *MappedValueOperator) Transform(dataset *types.DataSetv2, config string,
 		}
 	}
 
+	// The lookup below reads the map from its own copy of otherSets: an
+	// embedded map is a dataset this function creates and releases, and adding
+	// it to the caller's map would both change the caller's map and leave the
+	// caller holding a dataset it does not own (or panic on a nil map).
+	lookupSets := make(map[string]*types.DataSetv2, len(otherSets)+1)
+	for name, ds := range otherSets {
+		lookupSets[name] = ds
+	}
+
 	var tds *types.DataSetv2
 	if len(typedConfig.TargetData) > 0 {
 		// let's append static headers to our data
@@ -58,14 +67,15 @@ func (t *MappedValueOperator) Transform(dataset *types.DataSetv2, config string,
 		if err != nil {
 			return nil, err
 		}
+		defer tds.Release()
 		typedConfig.TargetDataset = RandStringBytesMaskImprSrcUnsafe(10)
-		otherSets[typedConfig.TargetDataset] = tds
+		lookupSets[typedConfig.TargetDataset] = tds
 	} else {
 		tds = otherSets[typedConfig.TargetDataset]
 	}
 
 	if tds.NumRows() < 1 || dataset.NumRows() < 1 {
-		return dataset, nil
+		return dataset.Share(), nil
 	}
 
 	// The map table has to be the two columns named above and nothing else. v1
@@ -96,10 +106,13 @@ func (t *MappedValueOperator) Transform(dataset *types.DataSetv2, config string,
 	}
 
 	lookupOp := &LookupOperator{}
-	transformedSet, err := lookupOp.Transform(dataset, string(textConf), otherSets)
+	transformedSet, err := lookupOp.Transform(dataset, string(textConf), lookupSets)
 	if err != nil {
 		return nil, err
 	}
+	// the lookup's result is an intermediate: the renamed table below is what
+	// the caller gets
+	defer transformedSet.Release()
 
 	// so is our new data is really string?
 	// let's try to guess it's real type
@@ -109,12 +122,7 @@ func (t *MappedValueOperator) Transform(dataset *types.DataSetv2, config string,
 	if lastCol.Name() != mapValueColumn {
 		return nil, errors.New("internal join error")
 	}
-	transformedSet, err = transformedSet.RenameColumn(mapValueColumn, typedConfig.NewColumnName)
-	if err != nil {
-		return nil, err
-	}
-
-	return transformedSet, nil
+	return transformedSet.RenameColumn(mapValueColumn, typedConfig.NewColumnName)
 }
 
 func (t *MappedValueOperator) buildConfiguration(config string) (*MappedValueConfiguration, error) {

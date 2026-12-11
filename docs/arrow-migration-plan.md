@@ -176,53 +176,51 @@ meaningless): float `/ 0` → null (v1 ±Inf; telling it from int/0 needs an
 operand parser), tostring(timestamp) → timestamp text (v1 `%g` epoch-ms),
 concat over a timestamp keeps it (v1 drops it), mincol/maxcol (see Decisions).
 
-## Phase 3 — Memory ownership
+## Phase 3 — Memory ownership ✅ (2026-12-11)
 
-Today everything uses `memory.DefaultAllocator` (GC-backed), so nothing actually
-leaks, but the Release contract is inconsistent and would leak under a C or
-checked allocator. Goal: one documented rule, enforced by tests.
+Checked with `memory.CheckedAllocator` (every byte accounted for) and with
+arrow's `assert` build tag (`go test -tags=duckdb_arrow,assert ./...` panics
+on a refcount going below zero) — both clean over the whole suite.
 
-- [ ] **3.1 Write the contract** on `types.TransformationOperatorv2`
-      (`types/types.go:567`) and `Transformv2`:
-      *An operator never takes ownership of `dataset` or `otherSets`. It always
-      returns a dataset the caller owns and must `Release()`. If it returns its
-      input unchanged it must `Retain()` it first.*
-- [ ] **3.2 Fix the aliasing returns** to `Retain()` before returning the input:
-      `processTransformationv2` empty-rows path, `Transformv2` empty path,
-      `lookup.go:344,471`, `sort.go:84,110`, GroupBy/NewColumn empty-dataset
-      returns.
-- [ ] **3.3 Release intermediates in `Transformv2`**: after each step, release
-      the previous step's output (never the caller's original input). Same in the
-      NewColumn batch path.
-- [ ] **3.4 Fix the known leaks:**
-  - `lookup.go:497` — tables produced by `TargetDatasetFilters` (and each
-    intermediate when there are several filters).
-  - `mappedValue.go:51-56` — converted `tds` stored in the caller's `otherSets`
-    under a random key: use a local copy of the map instead of mutating the
-    caller's, and release `tds` when done.
-  - `mappedValue.go:93-106` — lookup result not released after `RenameColumn`.
-  - `removeColumn.go` / `renameColumn.go` loops — each iteration's table is
-    dropped without release. Better: add `DataSetv2.RemoveColumns(names)` /
-    `RenameColumns(map)` that build the new schema in **one pass**.
-- [ ] **3.5 RenameColumn in one pass** (correctness, falls out of 3.4): apply the
-      whole map at once so swaps (`a→b, b→a`) work and chains are deterministic
-      (no Go map-order dependence). Validate: target names unique and not
-      clashing with untouched columns.
-- [ ] **3.6 Decide strictness (recommend: match v1 — ignore missing columns):**
-      RemoveColumn / RenameColumn error on a missing column; v1 ignores it. Saved
-      pipelines that remove a column which an upstream change already dropped
-      would start failing.
-- [ ] **3.7 Make the allocator injectable** so tests can use
-      `memory.NewCheckedAllocator`: a package-level allocator (e.g.
-      `types.Allocator`, default `memory.DefaultAllocator`) used by every
-      builder in `operatorv2/`, `types/`, `conversion/` (currently ~12 hard-coded
-      `memory.DefaultAllocator` uses).
-- [ ] **3.8 Leak tests**: for every operator and for multi-step `Transformv2`
-      pipelines, run with a checked allocator, release input + output, and
-      `AssertSize(t, 0)`. Replace the `Chunks()`-based probe in
-      `leakprobe_test.go`.
+- [x] **3.1 Contract** written on `types.DataSetv2` and `Transformv2`: an
+      operator never takes ownership of `dataset` / `otherSets` and always
+      returns a reference the caller owns. New helper `DataSetv2.Share()`
+      (Retain + return) for handing back the input unchanged.
+- [x] **3.2 Aliasing returns fixed** (input returned without a reference, so
+      caller releasing input + output double-released): `processTransformationv2`
+      and `Transformv2` empty paths, Sort (no rows / no sortable key), GroupBy
+      empty, Lookup (`mergeSets` empty right side, empty target/left),
+      MappedValue empty.
+- [x] **3.3 `Transformv2`** releases each step's output once the next step has
+      run (at most two tables alive); nil dataset is now an error, not a panic.
+- [x] **3.4 Leaks fixed** (all confirmed by the checked allocator first):
+  - RemoveColumn / RenameColumn: every per-column intermediate table.
+  - Lookup: tables produced by `TargetDatasetFilters`.
+  - MappedValue: embedded map table never released; lookup result not
+    released after the rename; caller's `otherSets` map was mutated (and a nil
+    map panicked) — now a local copy.
+  - Sort: arrow-go v18.8.0 bug — `kernels.SortIndices` never frees its scratch
+    buffers. Sort now runs SortIndices on the Go allocator (garbage, GC'd) and
+    `Take` on `types.Allocator`, instead of `compute.SortTable`, which also
+    ignored the library allocator entirely.
+- [ ] **3.5 RenameColumn in one pass** (swaps `a→b, b→a`, deterministic
+      chains) — not done; behaviour change, decide with 3.6.
+- [ ] **3.6 Strictness** (Remove/Rename error on a missing column, v1 ignores)
+      — not done; with the "v1 compatible" directive the answer is probably
+      "match v1", confirm.
+- [x] **3.7 Injectable allocator**: `types.Allocator` (default
+      `memory.DefaultAllocator`) used by every builder in `types/`,
+      `conversion/`, `operatorv2/` and by Sort's Take.
+- [x] **3.8 Leak tests**: `operatorv2/memleak_test.go` — every operator incl.
+      error paths and empty input, plus a check that releasing the output never
+      releases the input; `transformerv2_memleak_test.go` — whole pipelines
+      (12 steps, group-by, no steps, empty dataset, failing step). Verified the
+      pipeline test fails if `Transformv2` stops releasing intermediates.
+      `leakprobe_test.go` kept (still valid, narrower).
 
----
+Not leaks, by design: DuckDB's own memory lives in C, per query, and is freed
+by the deferred connector/connection/view/reader closes in
+`executeSQLQueryDuckWith`; results are copied into `types.Allocator` builders.
 
 ## Phase 4 — SQL function injection for v2
 
@@ -313,5 +311,6 @@ Record decisions and finished work here (date — what — where).
 
 - 2026-12-11 — Plan written from the v1/v2 operator audit. Objectify dropped from v2 scope.
 - 2026-12-11 — User decision: operators must stay v1 compatible (results, types, config).
+- 2026-12-11 — Phase 3 done: types.Allocator, ownership contract + Share(), leaks fixed in Remove/Rename/Lookup/MappedValue/Sort (arrow-go sort scratch-buffer bug worked around), Transformv2 releases intermediates; checked-allocator tests. 3.5/3.6 open.
 - 2026-12-11 — Phase 2 done: NewColumn v1 compatibility (identifiers, null-on-bad-value, integer division, IFEL, "strings", qlbridge builtins, aliases/naming). Batching removed by user. GroupBy sumx/average of all-null now 0 like v1.
 - 2026-12-11 — Phase 1 done: Filter and Aggregate on DuckDB, differential tests vs v1, qlbridge path test-only. Open: mincol/maxcol, GroupBy-on-text.

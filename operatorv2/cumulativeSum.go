@@ -6,7 +6,6 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
-	"github.com/apache/arrow-go/v18/arrow/memory"
 	_ "github.com/araddon/qlbridge/qlbdriver"
 	"github.com/liminaab/filtrify/types"
 )
@@ -42,7 +41,7 @@ func (t *CumulativeSumOperator) Transform(dataset *types.DataSetv2, config strin
 	// total repeated - that is what makes it cumulative. A null row adds nothing
 	// but still carries the total so far, which is how v1 handles a cell that is
 	// not numeric.
-	builder := array.NewFloat64Builder(memory.DefaultAllocator)
+	builder := array.NewFloat64Builder(types.Allocator)
 	defer builder.Release()
 	builder.Reserve(int(dataset.NumRows()))
 

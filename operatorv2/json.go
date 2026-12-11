@@ -9,7 +9,6 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
-	"github.com/apache/arrow-go/v18/arrow/memory"
 	_ "github.com/araddon/qlbridge/qlbdriver"
 	"github.com/liminaab/filtrify/types"
 )
@@ -106,7 +105,7 @@ func (t *JSONOperator) Transform(dataset *types.DataSetv2, config string, _ map[
 // map[string]string orders the keys alphabetically, which is what v1's output
 // looks like too.
 func buildJSONColumn(name string, fields []jsonField, numRows int64) (*arrow.Column, error) {
-	builder := array.NewStringBuilder(memory.DefaultAllocator)
+	builder := array.NewStringBuilder(types.Allocator)
 	defer builder.Release()
 	builder.Reserve(int(numRows))
 

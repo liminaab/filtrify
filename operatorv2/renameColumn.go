@@ -20,13 +20,19 @@ func (t *RenameColumnOperator) Transform(dataset *types.DataSetv2, config string
 	if err != nil {
 		return nil, err
 	}
+	// Each RenameColumn builds a new table, so every one but the last is an
+	// intermediate this function owns and has to give back. The caller's
+	// dataset is never released here.
+	result := dataset.Share()
 	for oldColName, newColName := range typedConfig.Columns {
-		dataset, err = dataset.RenameColumn(oldColName, newColName)
+		next, err := result.RenameColumn(oldColName, newColName)
+		result.Release()
 		if err != nil {
 			return nil, err
 		}
+		result = next
 	}
-	return dataset, nil
+	return result, nil
 }
 
 func (t *RenameColumnOperator) buildConfiguration(config string) (*RenameColumnConfiguration, error) {

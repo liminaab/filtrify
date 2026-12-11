@@ -78,7 +78,7 @@ func processTransformationv2(dataset *types.DataSetv2, step *types.Transformatio
 		return nil, errors.New("invalid configuration")
 	}
 	if dataset.NumRows() == 0 {
-		return dataset, nil
+		return dataset.Share(), nil
 	}
 	transformedData, err := op.Transform(dataset, step.Configuration, otherSets)
 	if err != nil {
@@ -98,20 +98,33 @@ func InjectSQLFunction(key string, op expr.CustomFunc) {
 }
 */
 
+// Transformv2 applies transformations to dataset in order and returns the
+// result, which the caller owns and must Release - including when it is the
+// input itself, handed back unchanged (an empty dataset, no steps): the caller
+// releases dataset and the result independently. Neither dataset nor otherSets
+// is released here.
+//
+// Each step's output is the next step's input and is released as soon as that
+// step has run, so a pipeline holds at most two tables at a time rather than
+// one per step. An injected operator has to follow the same contract as the
+// built-in ones (see types.DataSetv2): never release its input, and return a
+// reference the caller owns.
 func Transformv2(dataset *types.DataSetv2, transformations []*types.TransformationStep, otherSets map[string]*types.DataSetv2) (*types.DataSetv2, error) {
-	newData := dataset
-	var err error
+	if dataset == nil || dataset.Table == nil {
+		return nil, errors.New("cannot transform a nil dataset")
+	}
+	newData := dataset.Share()
 	if dataset.NumRows() == 0 {
 		return newData, nil
 	}
 
-	for i := 0; i < len(transformations); {
-		ts := transformations[i]
-		newData, err = processTransformationv2(newData, ts, otherSets)
+	for i, ts := range transformations {
+		next, err := processTransformationv2(newData, ts, otherSets)
+		newData.Release()
 		if err != nil {
 			return nil, fmt.Errorf("could not apply transformation: %s (%s operator, step %d)", err.Error(), ts.Operator.String(), i)
 		}
-		i++
+		newData = next
 	}
 
 	return newData, nil

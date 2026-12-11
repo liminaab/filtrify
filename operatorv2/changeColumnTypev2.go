@@ -11,7 +11,6 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
-	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/liminaab/filtrify/conversion"
 	"golang.org/x/text/language"
 	"golang.org/x/text/message"
@@ -239,7 +238,7 @@ func (t *ChangeColumnTypeOperator) convertColumn(col *arrow.Column, config Conve
 		return arrow.Column{}, errors.New("invalid target type")
 	}
 
-	theBuilder := array.NewBuilder(memory.DefaultAllocator, targetArrowType)
+	theBuilder := array.NewBuilder(types.Allocator, targetArrowType)
 	defer theBuilder.Release()
 
 	var newChunks []arrow.Array

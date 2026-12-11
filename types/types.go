@@ -18,8 +18,32 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 )
 
+// Allocator is the memory allocator every v2 table, column and builder in this
+// library is allocated from. It defaults to the Go allocator, whose memory the
+// garbage collector reclaims even if a Release is missed; swapping in another -
+// a C allocator, or memory.NewCheckedAllocator in a test - is what makes the
+// Retain/Release contract below matter, and what the leak tests use to check
+// it. Set it before running any transformation, not while one is in flight.
+var Allocator memory.Allocator = memory.DefaultAllocator
+
+// DataSetv2 is a dataset held as an Arrow table.
+//
+// Ownership: whoever creates a DataSetv2 owns one reference to it and must call
+// Release when done. Every function and operator in this library that returns
+// a DataSetv2 returns a reference the caller owns - a new table, or the input
+// with its reference count raised - and never takes ownership of a dataset it
+// is handed. So a caller always releases what it passed in and what it got
+// back, independently.
 type DataSetv2 struct {
 	arrow.Table
+}
+
+// Share returns t with one more reference taken, for a function that hands back
+// the dataset it was given unchanged: the caller releases what it passed in and
+// what it got back independently, so the returned reference has to be its own.
+func (t *DataSetv2) Share() *DataSetv2 {
+	t.Retain()
+	return t
 }
 
 func (t *DataSetv2) SerializeToParquet() ([]byte, error) {
@@ -38,9 +62,9 @@ func NewDataSetFromParquet(b []byte) (*DataSetv2, error) {
 	table, err := pqarrow.ReadTable(
 		context.Background(),
 		bytes.NewReader(b),
-		parquet.NewReaderProperties(memory.DefaultAllocator),
+		parquet.NewReaderProperties(Allocator),
 		pqarrow.ArrowReadProperties{Parallel: true, BatchSize: 64 * 1024},
-		memory.DefaultAllocator,
+		Allocator,
 	)
 	if err != nil {
 		return nil, err
@@ -357,7 +381,7 @@ func (t *DataSetv2) AddConstantColumn(name string, value interface{}, dt arrow.D
 		return nil, errors.New("cannot add a column with a nil type")
 	}
 
-	builder := array.NewBuilder(memory.DefaultAllocator, dt)
+	builder := array.NewBuilder(Allocator, dt)
 	defer builder.Release()
 
 	numRows := int(t.NumRows())
