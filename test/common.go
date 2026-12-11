@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -756,46 +755,7 @@ func LoadCSVFileFromTestDataDir(fullPath string, splitHeaders bool) (headers []s
 	return loadCSVFile(fullPath, splitHeaders)
 }
 
-func DownloadFile(url string, target string) error {
-	out, err := os.Create(target)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-	resp, err := http.Get(url)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	_, err = io.Copy(out, resp.Body)
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func DownloadZipFileIfNotExists(url string, zipPath string, filePath string) error {
-	_, err := os.Stat(filePath)
-	if err == nil {
-		return nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	_, err = os.Stat(zipPath)
-	if err == nil {
-		return Unzip(zipPath, filePath)
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	err = DownloadFile(url, zipPath)
-	if err != nil {
-		return err
-	}
-	return Unzip(zipPath, filePath)
-}
-
+// Unzip extracts the first file in the zip archive src to the path dest.
 func Unzip(src, dest string) error {
 	r, err := zip.OpenReader(src)
 	if err != nil {

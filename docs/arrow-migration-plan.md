@@ -326,6 +326,31 @@ Note: `InjectSQLFunctionv2` returns an error (unlike v1) — check it at
 start-up; it must run in `main` after `SetCalendarManager`, or keep the
 `init()` (the closure reads `calendarManager` at call time).
 
+## Test parity (2026-12-11)
+
+Every v1 test (105: root `transformer_*_test.go`, `conversion_test.go`,
+`conversion/conversion_test.go`) has a v2 counterpart, except the 4 Objectify
+tests (Objectify is out of v2 scope). Checked mechanically: each v1 body was
+diffed against its port after normalising the v1→v2 API differences
+(`Transform`→`Transformv2`, `operator.`→`operatorv2.`, `rowsOf`, `NumRows`).
+~40 ports are identical, the rest differ only mechanically or where the data
+model forces it (no row keys; Time64 has no date; Date32 no clock - see
+`v2WantOverrides`).
+
+- The 10 `*WithRowKey` ports were `t.Skip`; each v1 RowKey test is its base
+  test plus key bookkeeping, so the ports now run the base v2 test.
+- `TestDateConversion2v2` checked only row 0; now every row, as v1.
+- Big-data tests (v1 and v2) never ran: a failed download left a 0-byte
+  `/tmp/salesrecords.zip` that was then trusted forever (fixed: atomic download,
+  bad cached zip refetched), and the fixture host answers **406 to Go's HTTP
+  client** - so from Go it can never download. With the fixture downloaded
+  manually (`curl -L -o /tmp/salesrecords.zip <url>`), all 8 big-data tests
+  pass (100,000 rows; v2 is 2-7x faster than v1 per operation). The zip is now
+  vendored as `testdata/salesrecords.zip` (3.6 MB); `GetBigSalesData` extracts
+  it into `t.TempDir()`, a missing fixture fails instead of skipping, and the
+  download helpers are gone. Big-data tests run with `make testbigdata` /
+  `make testall` (not under `-short`).
+
 ## Phase 5 — Backlog (other audit findings, not yet scheduled)
 
 Conversion / infrastructure:

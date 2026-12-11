@@ -266,6 +266,11 @@ func TestChangeColumnTypeCombinationsv2(t *testing.T) {
 // See the note on TestRemoveColumnv2WithRowKey: a v2 dataset has no per-row key,
 // so what is left of v1's TestChangeColumnTypeWithRowKey is
 // TestChangeColumnTypev2.
+// TestChangeColumnTypev2WithRowKey is v1's TestChangeColumnTypeWithRowKey. That test is v1's TestChangeColumnType with a
+// key put on every input row and an assertion that every output row still has
+// one; transformation and assertions are otherwise identical. A v2 table has no
+// per-row keys (see rowsOf), so the key half has nothing to port and what is
+// left is exactly TestChangeColumnTypev2.
 func TestChangeColumnTypev2WithRowKey(t *testing.T) {
-	t.Skip("v2 datasets carry no per-row key - see rowsOf in transformerv2_common_test.go")
+	TestChangeColumnTypev2(t)
 }

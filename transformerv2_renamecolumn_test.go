@@ -48,6 +48,11 @@ func TestRenameColumnv2(t *testing.T) {
 // See the note on TestRemoveColumnv2WithRowKey: a v2 dataset has no per-row key,
 // so the key half of v1's TestRenameColumnWithRowKey has nothing to assert on and
 // the rest of it is TestRenameColumnv2.
+// TestRenameColumnv2WithRowKey is v1's TestRenameColumnWithRowKey. That test is v1's TestRenameColumn with a
+// key put on every input row and an assertion that every output row still has
+// one; transformation and assertions are otherwise identical. A v2 table has no
+// per-row keys (see rowsOf), so the key half has nothing to port and what is
+// left is exactly TestRenameColumnv2.
 func TestRenameColumnv2WithRowKey(t *testing.T) {
-	t.Skip("v2 datasets carry no per-row key - see rowsOf in transformerv2_common_test.go")
+	TestRenameColumnv2(t)
 }

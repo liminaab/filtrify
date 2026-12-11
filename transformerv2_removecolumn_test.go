@@ -50,6 +50,11 @@ func TestRemoveColumnv2(t *testing.T) {
 // there is nothing to assign and nothing to check; what remains is the same
 // remove-column assertion over the same data, which TestRemoveColumnv2 above
 // already makes. The test is kept so the pairing with v1 stays visible.
+// TestRemoveColumnv2WithRowKey is v1's TestRemoveColumnWithRowKey. That test is v1's TestRemoveColumn with a
+// key put on every input row and an assertion that every output row still has
+// one; transformation and assertions are otherwise identical. A v2 table has no
+// per-row keys (see rowsOf), so the key half has nothing to port and what is
+// left is exactly TestRemoveColumnv2.
 func TestRemoveColumnv2WithRowKey(t *testing.T) {
-	t.Skip("v2 datasets carry no per-row key - see rowsOf in transformerv2_common_test.go")
+	TestRemoveColumnv2(t)
 }

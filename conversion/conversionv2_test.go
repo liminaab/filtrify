@@ -39,10 +39,17 @@ func TestDateConversion2v2(t *testing.T) {
 	assert.Equal(int64(1), result.NumCols())
 	column0 := result.Column(0)
 	assert.Equal(int64(arrow.PrimitiveTypes.Date32.ID()), int64(column0.DataType().ID()))
-	chunk0 := column0.Data().Chunks()[0]
-	dateChunk := chunk0.(*array.Date32)
-	theDate := dateChunk.Value(0).ToTime()
-	assert.Equal("02/13/2024", theDate.Format("01/02/2006"))
+	// every row, as v1 checks every row
+	row := 0
+	for _, chunk := range column0.Data().Chunks() {
+		dateChunk := chunk.(*array.Date32)
+		for i := 0; i < dateChunk.Len(); i++ {
+			assert.False(dateChunk.IsNull(i), "row %d is null", row)
+			assert.Equal("02/13/2024", dateChunk.Value(i).ToTime().Format("01/02/2006"), "row %d", row)
+			row++
+		}
+	}
+	assert.Equal(len(sampleDateTable)-1, row)
 }
 
 func TestSimpleConversionWithoutHeader(t *testing.T) {
