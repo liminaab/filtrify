@@ -798,7 +798,7 @@ func TestNewColumnGroupByOrder(t *testing.T) {
 				t.Fatalf("%s: %v", column, err)
 			}
 			var got []float64
-			for v := range out.ValuesByName[float64]("total") {
+			for v := range types.ValuesByName[float64](out, "total") {
 				got = append(got, *v)
 			}
 			if len(got) != len(want) {

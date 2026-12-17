@@ -158,18 +158,19 @@ type valuer[T any] interface {
 	Value(i int) T
 }
 
-func (t *DataSetv2) ValuesByName[T any](name string) iter.Seq[*T] {
+// ValuesByName is Values for the column called name, or nil if t has no such column.
+func ValuesByName[T any](t *DataSetv2, name string) iter.Seq[*T] {
 	col := t.GetColumn(name)
 	if col == nil {
 		return nil
 	}
-	return t.Values[T](col)
+	return Values[T](col)
 }
 
 // Values yields a pointer to every row of col across all chunks,
 // or nil for null rows. Each pointer is fresh, so it's safe to keep.
 // It panics if the column's arrays don't have a Value(int) T method.
-func (t *DataSetv2) Values[T any](col *arrow.Column) iter.Seq[*T] {
+func Values[T any](col *arrow.Column) iter.Seq[*T] {
 	return func(yield func(*T) bool) {
 		for _, chunk := range col.Data().Chunks() {
 			arr, ok := chunk.(valuer[T])

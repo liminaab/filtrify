@@ -437,7 +437,7 @@ func TestRowKeysStayWithTheirRows(t *testing.T) {
 			require.True(t, out.HasRowKeys())
 			got := out.RowKeys()
 			i := 0
-			for v := range out.ValuesByName[int32]("n") {
+			for v := range types.ValuesByName[int32](out, "n") {
 				require.NotNil(t, got[i])
 				require.Equal(t, fmt.Sprintf("k%d", *v), *got[i], "row %d", i)
 				i++
