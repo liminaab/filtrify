@@ -47,7 +47,8 @@ type LookupConfiguration struct {
 }
 
 // LookupErrorColumnPrefix prefixes the column RejectAmbiguousMatches adds; the rest of
-// the name is the lookup's left join columns, comma separated.
+// the name is the lookup's left join columns, comma separated, suffixed like any
+// other added column when the dataset already has a column of that name.
 const LookupErrorColumnPrefix = "__lookup_error."
 
 // appendArrayValue copies slot i of arr into b. Both must have the same type -
@@ -138,30 +139,32 @@ func (t *LookupOperator) isSelectedColumn(colName string, config *LookupConfigur
 	return false
 }
 
-func (t *LookupOperator) getRightColumnName(orgDataset *types.DataSetv2, colName string, config *LookupConfiguration) string {
+func (t *LookupOperator) getRightColumnName(taken map[string]bool, colName string, config *LookupConfiguration) string {
 	var columnName string
 	if config.RemoveRightDatasetPrefix {
 		columnName = colName
 	} else {
 		columnName = fmt.Sprintf("%s.%s", config.TargetDataset, colName)
 	}
+	return uniqueLookupColumnName(taken, columnName)
+}
+
+// uniqueLookupColumnName returns columnName, suffixed until no name in taken has
+// it, and adds the result to taken. The suffixing is v1's, which appends to the
+// already suffixed name (a, a_1, a_1_2); that is kept so a lookup v1 names
+// without a clash comes out the same.
+//
+// v1 only checks against the left side's columns. taken also holds every column
+// the lookup has added so far, so two right columns cannot both become a_1
+// (right a and a_1 against left a), and a second ambiguity-checked lookup on the
+// same key does not add a second error column of the same name.
+func uniqueLookupColumnName(taken map[string]bool, columnName string) string {
 	counter := 1
-	for {
-		exists := false
-		// let's check if this name already exists
-		for i := range orgDataset.NumCols() {
-			if orgDataset.Column(int(i)).Name() == columnName {
-				exists = true
-				break
-			}
-		}
-		if exists {
-			columnName = fmt.Sprintf("%s_%d", columnName, counter)
-			counter++
-		} else {
-			break
-		}
+	for taken[columnName] {
+		columnName = fmt.Sprintf("%s_%d", columnName, counter)
+		counter++
 	}
+	taken[columnName] = true
 	return columnName
 }
 
@@ -403,10 +406,12 @@ func (t *LookupOperator) mergeSets(left *types.DataSetv2, right *types.DataSetv2
 		}
 	}()
 
+	taken := make(map[string]bool, int(left.NumCols())+targetWidth+1)
 	for i := range left.NumCols() {
 		col := left.Column(int(i))
 		col.Retain() // we release it below, so take a ref of our own
 		newColumns = append(newColumns, *col)
+		taken[col.Name()] = true
 	}
 
 	produced := 0
@@ -425,7 +430,7 @@ func (t *LookupOperator) mergeSets(left *types.DataSetv2, right *types.DataSetv2
 			// e.g. a join column repeated in config.Columns
 			return nil, errors.New("invalid lookup configuration")
 		}
-		joinedCol, err := t.gatherColumn(rightCol, t.getRightColumnName(left, rightCol.Name(), config), matches)
+		joinedCol, err := t.gatherColumn(rightCol, t.getRightColumnName(taken, rightCol.Name(), config), matches)
 		if err != nil {
 			return nil, err
 		}
@@ -436,11 +441,11 @@ func (t *LookupOperator) mergeSets(left *types.DataSetv2, right *types.DataSetv2
 	// if the configuration is invalid - some columns might be missing
 	// let's fill them with nil columns
 	for i := int(left.NumCols()) + produced; i < int(left.NumCols())+targetWidth; i++ {
-		newColumns = append(newColumns, *placeholderColumn(fmt.Sprintf("column_%d", i), left.NumRows()))
+		newColumns = append(newColumns, *placeholderColumn(uniqueLookupColumnName(taken, fmt.Sprintf("column_%d", i)), left.NumRows()))
 	}
 
 	if config.RejectAmbiguousMatches {
-		newColumns = append(newColumns, *lookupErrorColumn(LookupErrorColumnPrefix+strings.Join(leftNames, ","), lookupErrors))
+		newColumns = append(newColumns, *lookupErrorColumn(uniqueLookupColumnName(taken, LookupErrorColumnPrefix+strings.Join(leftNames, ",")), lookupErrors))
 	}
 
 	fields := make([]arrow.Field, len(newColumns))

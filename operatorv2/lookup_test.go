@@ -3,6 +3,7 @@ package operatorv2
 import (
 	"encoding/json"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -1016,6 +1017,76 @@ func TestLookupV2BasicJoinValues(t *testing.T) {
 			t.Errorf("row %d: expected instrument name %q, got %q (null = %v)", ri, want, got, isNull)
 		}
 	}
+}
+
+// TestLookupV2AddedColumnNamesAreUnique covers the names v1 repeats. v1 checks
+// a right column's name only against the left side, so right a and a_1 joined
+// onto a left a both become a_1, and the error column of an ambiguity-checked
+// lookup is named after the key alone, so a second such lookup on the same key
+// adds another column of the same name.
+func TestLookupV2AddedColumnNamesAreUnique(t *testing.T) {
+	lookup := func(t *testing.T, left *types.DataSetv2, right [][]string, config *LookupConfiguration) *types.DataSetv2 {
+		t.Helper()
+		rightDs, err := conversion.ConvertToTypedDatav2(right, true, true, nil, true)
+		if err != nil {
+			t.Fatalf("right conversion failed: %v", err)
+		}
+		defer rightDs.Release()
+		cfg, err := json.Marshal(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := (&LookupOperator{}).Transform(left, string(cfg),
+			map[string]*types.DataSetv2{config.TargetDataset: rightDs})
+		if err != nil {
+			t.Fatalf("lookup failed: %v", err)
+		}
+		return out
+	}
+	assertColumns := func(t *testing.T, ds *types.DataSetv2, want []string) {
+		t.Helper()
+		got := make([]string, ds.NumCols())
+		for i := range got {
+			got[i] = ds.Column(i).Name()
+		}
+		if strings.Join(got, "|") != strings.Join(want, "|") {
+			t.Errorf("columns are %q, want %q", got, want)
+		}
+	}
+	left, err := conversion.ConvertToTypedDatav2([][]string{{"id", "a"}, {"1", "x"}}, true, true, nil, true)
+	if err != nil {
+		t.Fatalf("left conversion failed: %v", err)
+	}
+	defer left.Release()
+
+	t.Run("right columns that suffix onto each other", func(t *testing.T) {
+		out := lookup(t, left, [][]string{{"id", "a", "a_1"}, {"1", "y", "z"}}, &LookupConfiguration{
+			TargetDataset:            "r",
+			Columns:                  []*JoinColumn{{Left: "id", Right: "id"}},
+			RemoveRightMatchColumn:   true,
+			RemoveRightDatasetPrefix: true,
+		})
+		defer out.Release()
+		assertColumns(t, out, []string{"id", "a", "a_1", "a_1_1"})
+	})
+
+	t.Run("two ambiguity-checked lookups on one key", func(t *testing.T) {
+		config := func(target string) *LookupConfiguration {
+			return &LookupConfiguration{
+				TargetDataset:          target,
+				Columns:                []*JoinColumn{{Left: "id", Right: "id"}},
+				RemoveRightMatchColumn: true,
+				RejectAmbiguousMatches: true,
+			}
+		}
+		first := lookup(t, left, [][]string{{"id", "b"}, {"1", "y"}}, config("r1"))
+		defer first.Release()
+		second := lookup(t, first, [][]string{{"id", "c"}, {"1", "z"}}, config("r2"))
+		defer second.Release()
+		assertColumns(t, second, []string{
+			"id", "a", "r1.b", LookupErrorColumnPrefix + "id", "r2.c", LookupErrorColumnPrefix + "id_1",
+		})
+	})
 }
 
 // Row counts never change: a lookup is a left join that keeps the first match.

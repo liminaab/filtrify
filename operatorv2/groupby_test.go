@@ -1232,6 +1232,38 @@ func TestGroupByReservedColumnName(t *testing.T) {
 	}
 }
 
+// TestGroupByRepeatedAggregateAlias: a second aggregate over the same column is
+// named after it with its index appended (qty1). lmnagg and weighted_average are
+// not rewritten for DuckDB, so their expression keeps the alias it was built
+// with - which v1 writes as `qty`1, a parse error once translated.
+func TestGroupByRepeatedAggregateAlias(t *testing.T) {
+	data := [][]string{
+		{"g", "qty", "w"},
+		{"a", "1", "1"},
+		{"a", "3", "3"},
+		{"b", "5", "1"},
+	}
+
+	for _, tc := range []struct {
+		method  string
+		columns []string
+		want    []string
+	}{
+		{"lmnagg", []string{"qty"}, []string{"1|a|4|4", "2|a|1|<null>", "2|a|3|<null>", "1|b|5|5", "2|b|5|<null>"}},
+		{"weighted_average", []string{"qty", "w"}, []string{"1|a|4|2.5", "2|a|1|<null>", "2|a|3|<null>", "1|b|5|5", "2|b|5|<null>"}},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			assertGroupByRows(t, data, &GroupByConfiguration{
+				GroupBy: []string{"g"},
+				Select: []*AggregateSelect{
+					{Columns: []string{"qty"}, Method: "sumx"},
+					{Columns: tc.columns, Method: tc.method},
+				},
+			}, tc.want)
+		})
+	}
+}
+
 // TestGroupByColumnNamesAreNotParsed: a column name holding a backtick, a quote
 // or something that looks like SQL has to be carried through as a name rather
 // than as syntax. The bookkeeping columns the query adds also have to stay clear

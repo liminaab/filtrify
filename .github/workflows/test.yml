@@ -37,14 +37,18 @@ jobs:
       - name: Run race detector
         run: go test -tags=duckdb_arrow -race -short ./...
 
-      # The tag is mandatory, so guard that it stays mandatory: a tagless build
-      # must fail. Without this, someone could delete duckdb_disabled.go and
-      # nothing in CI would notice.
-      - name: Verify the build requires the duckdb_arrow tag
+      # The tag is mandatory for operatorv2 and only for it. Guard both halves:
+      # a tagless operatorv2 build must fail (without this, someone could delete
+      # duckdb_disabled.go and nothing in CI would notice), and the root package
+      # - the v1 API - must keep building with no tag and no cgo, so v1-only
+      # consumers are not forced onto DuckDB.
+      - name: Verify only operatorv2 requires the duckdb_arrow tag
         run: |
-          if go build ./... 2>/dev/null; then
-            echo "::error::go build ./... succeeded without -tags=duckdb_arrow;" \
+          if go build ./operatorv2/... 2>/dev/null; then
+            echo "::error::go build ./operatorv2/... succeeded without -tags=duckdb_arrow;" \
                  "the operatorv2 package is supposed to require it (see operatorv2/duckdb_disabled.go)"
             exit 1
           fi
-          echo "OK: building without -tags=duckdb_arrow fails as intended"
+          echo "OK: building operatorv2 without -tags=duckdb_arrow fails as intended"
+          CGO_ENABLED=0 go build . ./operator/... ./conversion/... ./types/...
+          echo "OK: the v1 API builds without the tag and without cgo"

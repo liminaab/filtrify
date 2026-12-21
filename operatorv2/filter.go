@@ -38,10 +38,17 @@ type Criteria struct {
 func parsePercentage(data string) (float64, error) {
 	newData := strings.ReplaceAll(data, " ", "")
 	if strings.Contains(newData, "%") {
-		newData = strings.ReplaceAll(data, "%", "")
+		newData = strings.ReplaceAll(newData, "%", "")
 		return strconv.ParseFloat(newData, 64)
 	}
 	return 0, errors.New("invalid percentage format")
+}
+
+// formatFilterFloat writes a filter value with as many digits as it needs. v1
+// uses %f, which rounds to six decimals, so a value with more digits than that
+// never compares equal to itself.
+func formatFilterFloat(f float64) string {
+	return strconv.FormatFloat(f, 'g', -1, 64)
 }
 
 func (t *FilterOperator) getDynamicDateTime(c *Criteria) (string, error) {
@@ -139,7 +146,7 @@ func (t *FilterOperator) buildComparisonQuery(c *Criteria, colType types.CellDat
 				return "", err
 			}
 		}
-		return fmt.Sprintf("%s %s %f", c.FieldName, c.Operator, i), nil
+		return fmt.Sprintf("%s %s %s", c.FieldName, c.Operator, formatFilterFloat(i)), nil
 	case types.TimestampType:
 		return t.buildTimestampQuery(c)
 	case types.DateType:
@@ -189,7 +196,7 @@ func (t *FilterOperator) buildEqualsQuery(c *Criteria, colType types.CellDataTyp
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("%s %s %f", c.FieldName, c.Operator, i), nil
+		return fmt.Sprintf("%s %s %s", c.FieldName, c.Operator, formatFilterFloat(i)), nil
 	case types.BoolType:
 		data := strings.ToLower(c.Value)
 		if data == "true" {
@@ -286,6 +293,15 @@ func (t *FilterOperator) compileListComparisonStatements(statement *FilterCriter
 	val := statement.Criteria.Value
 	val = val[1 : len(val)-1]
 	values := strings.Split(val, ",")
+	// A list asks whether the field is one of the values. For a negated
+	// operator that is "none of them", so the comparisons have to be ANDed: v1
+	// ORs them regardless, and a != list then matches every row, since no value
+	// equals both 2 and 3.
+	chain := "OR"
+	switch statement.Criteria.Operator {
+	case "!=", "NOT CONTAINS":
+		chain = "AND"
+	}
 	for i, v := range values {
 		s := &FilterCriteria{
 			Criteria: &Criteria{
@@ -296,7 +312,7 @@ func (t *FilterOperator) compileListComparisonStatements(statement *FilterCriter
 		}
 		newStatement.NestedCriterias = append(newStatement.NestedCriterias, s)
 		if i != len(values)-1 {
-			newStatement.ChainWith = append(newStatement.ChainWith, "OR")
+			newStatement.ChainWith = append(newStatement.ChainWith, chain)
 		}
 	}
 

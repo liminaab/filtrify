@@ -112,12 +112,10 @@ func TestRenameColumnMatchesV1(t *testing.T) {
 		"one column":        `{"columns":{"a":"A"}}`,
 		"several columns":   `{"columns":{"a":"A","c":"C"}}`,
 		"a swap":            `{"columns":{"a":"b","b":"a"}}`,
-		"a chain":           `{"columns":{"a":"b","b":"c","c":"d"}}`,
+		"a chain":           `{"columns":{"a":"b","b":"c","c":"d","d":"e"}}`,
 		"a missing column":  `{"columns":{"nope":"x"}}`,
 		"missing and real":  `{"columns":{"nope":"x","d":"D"}}`,
-		"onto a kept name":  `{"columns":{"a":"b"}}`,
 		"to its own name":   `{"columns":{"a":"a"}}`,
-		"two onto one name": `{"columns":{"a":"z","b":"z"}}`,
 		"no columns listed": `{"columns":{}}`,
 		"empty config":      ``,
 	} {
@@ -125,6 +123,49 @@ func TestRenameColumnMatchesV1(t *testing.T) {
 			assertSameColumnShape(t, &operator.RenameColumnOperator{}, &RenameColumnOperator{}, config)
 		})
 	}
+}
+
+// TestRenameColumnRejectsDuplicateNames covers the renames v1 accepts and v2
+// does not: ones that leave two columns of the same name.
+func TestRenameColumnRejectsDuplicateNames(t *testing.T) {
+	ds, err := conversion.ConvertToTypedDatav2(columnShapeData, true, true, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ds.Release()
+
+	for name, tc := range map[string]struct {
+		config string
+		want   string
+	}{
+		"onto a kept name":  {`{"columns":{"a":"b"}}`, "cannot rename column “a” to “b”"},
+		"two onto one name": {`{"columns":{"a":"z","b":"z"}}`, "to “z”: another column already has that name"},
+		// d keeps its name, so c cannot take it
+		"a chain ending on a kept name": {`{"columns":{"a":"b","b":"c","c":"d"}}`, "cannot rename column “c” to “d”"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := (&RenameColumnOperator{}).Transform(ds, tc.config, nil)
+			if err == nil {
+				defer out.Release()
+				t.Fatalf("expected an error, got:\n%s", dumpDataSet(out))
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q does not contain %q", err, tc.want)
+			}
+		})
+	}
+
+	// a name the input already repeats is not this operator's doing
+	dup, err := conversion.ConvertToTypedDatav2([][]string{{"a", "a", "b"}, {"1", "2", "3"}}, true, true, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dup.Release()
+	out, err := (&RenameColumnOperator{}).Transform(dup, `{"columns":{"b":"c"}}`, nil)
+	if err != nil {
+		t.Fatalf("renaming next to a repeated input name failed: %v", err)
+	}
+	out.Release()
 }
 
 // TestRenameColumnIsDeterministic runs a chain of renames many times: they are

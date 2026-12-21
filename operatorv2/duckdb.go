@@ -8,6 +8,8 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
 	"regexp"
 	"strconv"
 	"strings"
@@ -548,6 +550,15 @@ func decimalScale(dt arrow.DataType) (int32, bool) {
 	return 0, false
 }
 
+// duckIntFitsInt32 reports whether every value of integer type dt fits an int32.
+func duckIntFitsInt32(dt arrow.DataType) bool {
+	switch dt.ID() {
+	case arrow.INT8, arrow.INT16, arrow.INT32, arrow.UINT8, arrow.UINT16:
+		return true
+	}
+	return false
+}
+
 func duckKindOfCellType(t types.CellDataType) duckTypeKind {
 	switch t {
 	case types.IntType, types.LongType:
@@ -587,7 +598,15 @@ func canonicalDuckResultType(dt arrow.DataType, existing types.CellDataType, has
 	// integers to DECIMAL(38,0) and a division to DOUBLE precisely because the
 	// result no longer fits the input, so forcing such a column back to a narrow
 	// IntType would overflow it. Same family means the value round-trips.
+	//
+	// Within the integer family the width still has to fit: IntType is int32,
+	// and DuckDB computes integers at any width, so a result it produced as
+	// BIGINT - CAST(n AS BIGINT) * 1000000000, say - is only kept as an
+	// integer of that width. Narrowing it to the input's int32 would wrap.
 	if hasExisting && duckKindOfCellType(existing) == kind {
+		if existing == types.IntType && !duckIntFitsInt32(dt) {
+			return arrow.PrimitiveTypes.Int64
+		}
 		return conversion.ArrowType(existing)
 	}
 
@@ -678,6 +697,12 @@ func appendDuckValue(b array.Builder, arr arrow.Array, i int) error {
 		if err != nil {
 			return err
 		}
+		// canonicalDuckResultType only picks int32 for a result DuckDB computed
+		// in 32 bits or fewer, so this is a guard rather than a path - but a
+		// conversion that wraps would be silent, so it is checked anyway.
+		if v < math.MinInt32 || v > math.MaxInt32 {
+			return fmt.Errorf("value %d does not fit a %s column", v, types.IntType)
+		}
 		bb.Append(int32(v))
 	case *array.Int64Builder:
 		v, err := duckValueAsInt64(arr, i)
@@ -744,16 +769,58 @@ func duckValueAsInt64(arr arrow.Array, i int) (int64, error) {
 	case *array.Uint32:
 		return int64(a.Value(i)), nil
 	case *array.Uint64:
-		return int64(a.Value(i)), nil
+		v := a.Value(i)
+		if v > math.MaxInt64 {
+			return 0, fmt.Errorf("value %d does not fit a %s column", v, types.LongType)
+		}
+		return int64(v), nil
 	}
-	// A DuckDB aggregate over integers yields a decimal, and a division yields a
-	// float; both still belong in an integer column when that is what the input
-	// column was.
+	// A DuckDB aggregate over integers yields a decimal with no fractional
+	// digits - sum() is DECIMAL(38,0), HUGEINT arrives the same way. It is read
+	// as the integer it is: through float64 it would round past 2^53.
+	if v, ok, err := duckDecimalAsInt64(arr, i); ok {
+		return v, err
+	}
+	// A division yields a float; it still belongs in an integer column when
+	// that is what the input column was.
 	f, err := duckValueAsFloat64(arr, i)
 	if err != nil {
 		return 0, err
 	}
 	return int64(f), nil
+}
+
+// duckDecimalAsInt64 reads row i of a scale-0 decimal array as an int64. ok is
+// false when arr is not one; a value outside the int64 range is an error rather
+// than one that wraps.
+func duckDecimalAsInt64(arr arrow.Array, i int) (v int64, ok bool, err error) {
+	if scale, isDecimal := decimalScale(arr.DataType()); !isDecimal || scale != 0 {
+		return 0, false, nil
+	}
+	var n *big.Int
+	switch a := arr.(type) {
+	case *array.Decimal32:
+		return int64(a.Value(i)), true, nil
+	case *array.Decimal64:
+		return int64(a.Value(i)), true, nil
+	case *array.Decimal128:
+		d := a.Value(i)
+		// the value is an int64 exactly when the high word is the sign
+		// extension of the low one
+		lo, hi := d.LowBits(), d.HighBits()
+		if (hi == 0 && lo <= math.MaxInt64) || (hi == -1 && lo > math.MaxInt64) {
+			return int64(lo), true, nil
+		}
+		n = d.BigInt()
+	case *array.Decimal256:
+		n = a.Value(i).BigInt()
+		if n.IsInt64() {
+			return n.Int64(), true, nil
+		}
+	default:
+		return 0, false, nil
+	}
+	return 0, true, fmt.Errorf("value %s does not fit a %s column", n, types.LongType)
 }
 
 func duckValueAsFloat64(arr arrow.Array, i int) (float64, error) {

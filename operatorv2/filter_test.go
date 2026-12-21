@@ -195,7 +195,6 @@ func TestFilterParity(t *testing.T) {
 		"int =":              criteria("qty", "=", "20"),
 		"int !=":             criteria("qty", "!=", "20"),
 		"int list":           criteria("qty", "=", "(20, 300)"),
-		"int list !=":        criteria("qty", "!=", "(20, 300)"),
 		"long >":             criteria("big", ">", "6500000000"),
 		"long =":             criteria("big", "=", "5000000000"),
 		"double >":           criteria("val", ">", "1500"),
@@ -271,6 +270,59 @@ func TestFilterParity(t *testing.T) {
 	}
 	for name, fc := range cases {
 		t.Run(name, func(t *testing.T) { assertSameFilterOutput(t, filterTestData, fc) })
+	}
+}
+
+// TestFilterCorrectedFromV1 pins the filters v2 deliberately answers
+// differently from v1, because v1's answer is a bug in how it writes the query:
+//
+//   - A negated list (!= or NOT CONTAINS over "(a, b)") ORs its comparisons, so
+//     every row passes - nothing equals both a and b. v2 ANDs them.
+//   - A double is written with %f, which rounds to six decimals, so a value
+//     with more digits never compares equal to itself.
+//   - A percentage with a space before the sign ("50 %") has the space stripped
+//     and then put back, so it fails to parse.
+func TestFilterCorrectedFromV1(t *testing.T) {
+	data := [][]string{
+		{"name", "qty", "val"},
+		{"a", "1", "1.1234567"},
+		{"ab", "2", "2"},
+		{"b", "3", "50"},
+		{"", "", ""},
+	}
+	ds := duckTestDataset(t, data)
+	defer ds.Release()
+
+	for name, tc := range map[string]struct {
+		fc   *FilterCriteria
+		want []string
+	}{
+		// the empty row stays, as it does for a single !=
+		"int list !=":         {criteria("qty", "!=", "(2, 3)"), []string{"a", ""}},
+		"double list !=":      {criteria("val", "!=", "(2, 50)"), []string{"a", ""}},
+		"string list !=":      {criteria("name", "!=", "(a, b)"), []string{"ab", ""}},
+		"list NOT CONTAINS":   {criteria("name", "NOT CONTAINS", "(a, x)"), []string{"b"}},
+		"list = still ORs":    {criteria("qty", "=", "(2, 3)"), []string{"ab", "b"}},
+		"double = precise":    {criteria("val", "=", "1.1234567"), []string{"a"}},
+		"double >= precise":   {criteria("val", ">=", "1.1234567"), []string{"a", "ab", "b"}},
+		"double > precise":    {criteria("val", ">", "1.1234567"), []string{"ab", "b"}},
+		"percentage":          {criteria("val", "<", "50%"), []string{"a", "ab"}},
+		"percentage w/ space": {criteria("val", "<", "50 %"), []string{"a", "ab"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := (&FilterOperator{}).Transform(ds, filterConfig(t, tc.fc), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer out.Release()
+			got := make([]string, out.NumRows())
+			for r := range got {
+				got[r], _ = cellText(out.GetColumn("name"), r)
+			}
+			if strings.Join(got, "|") != strings.Join(tc.want, "|") {
+				t.Errorf("want %q, got %q", tc.want, got)
+			}
+		})
 	}
 }
 

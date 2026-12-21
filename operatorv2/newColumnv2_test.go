@@ -488,6 +488,19 @@ func TestNewColumnV2Corrections(t *testing.T) {
 		})
 	})
 
+	// A parenthesis or comma inside a string literal: v1 splits the select list
+	// with only backticks treated as quotes, so the ')' closes the call early
+	// and the next comma reads as a second statement, which it rejects.
+	t.Run("punctuation inside a string literal", func(t *testing.T) {
+		data := [][]string{
+			{"a", "b"},
+			{"x", "y"},
+		}
+		assertNewColumnValue(t, data, "CONCAT(`a`, ')', `b`) AS `c`", "c", "x)y")
+		assertNewColumnValue(t, data, "CONCAT(`a`, '(', `b`) AS `c`", "c", "x(y")
+		assertNewColumnValue(t, data, "CONCAT(`a`, ',', `b`) AS `c`", "c", "x,y")
+		assertNewColumnValue(t, data, "CONCAT(`a`, 'it''s ), (', `b`) AS `c`", "c", "xit's ), (y")
+	})
 }
 
 // assertNewColumnValue runs v2 and checks that every row's named column holds

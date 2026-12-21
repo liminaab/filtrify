@@ -450,6 +450,52 @@ func TestDuckKeepsColumnTypes(t *testing.T) {
 			t.Errorf("sum is %q, want 460", text)
 		}
 	})
+
+	t.Run("an integer aggregate is exact past 2^53", func(t *testing.T) {
+		// the DECIMAL(38,0) is read as an integer; through float64 the sum
+		// would round to 9007199254740992
+		long := duckTestDataset(t, [][]string{{"v"}, {"9007199254740993"}})
+		defer long.Release()
+		_, longTypes := extractHeadersAndTypeMap(long)
+		got, err := executeSQLQueryDuck("SELECT sum(`v`) AS `v` FROM ext", long, longTypes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer got.Release()
+		if text, _ := cellText(got.Column(0), 0); text != "9007199254740993" {
+			t.Errorf("sum is %q, want 9007199254740993", text)
+		}
+	})
+
+	t.Run("an integer aggregate past int64 is an error", func(t *testing.T) {
+		long := duckTestDataset(t, [][]string{{"v"}, {"9223372036854775807"}, {"1"}})
+		defer long.Release()
+		_, longTypes := extractHeadersAndTypeMap(long)
+		got, err := executeSQLQueryDuck("SELECT sum(`v`) AS `v` FROM ext", long, longTypes)
+		if err == nil {
+			defer got.Release()
+			t.Fatalf("expected an out-of-range error, got:\n%s", dumpDataSet(got))
+		}
+		if !strings.Contains(err.Error(), "does not fit") {
+			t.Errorf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("a BIGINT result keeps its width under an int column's name", func(t *testing.T) {
+		// the input type only wins when the value fits it: forcing this back to
+		// the IntType column's int32 would wrap 5000000000 to 705032704
+		got, err := executeSQLQueryDuck("SELECT CAST(`Quantity` AS BIGINT) * 1000000000 AS `Quantity` FROM ext WHERE ( `Quantity` = 100 )", ds, colTypes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer got.Release()
+		if got.Column(0).DataType().ID() != arrow.INT64 {
+			t.Errorf("Quantity came back as %s, want int64", got.Column(0).DataType())
+		}
+		if text, _ := cellText(got.Column(0), 0); text != "100000000000" {
+			t.Errorf("Quantity is %q, want 100000000000", text)
+		}
+	})
 }
 
 // TestDuckEmptyDataset: a dataset with no rows still has to produce the right

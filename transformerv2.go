@@ -1,4 +1,10 @@
+//go:build duckdb_arrow
+
 package filtrify
+
+// The v2 entry points sit behind the duckdb_arrow tag that operatorv2 requires,
+// so the package still builds without it: a consumer of the v1 Transform API
+// does not need the tag, cgo or DuckDB's native libraries.
 
 import (
 	"errors"

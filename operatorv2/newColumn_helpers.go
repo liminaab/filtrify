@@ -78,52 +78,37 @@ func hasAggCall(statement string) bool {
 	return false
 }
 
-type selectState int
-
-const (
-	no_call selectState = iota
-	in_call
-	param_name
-)
-
+// splitStatements splits a select list on its top-level commas. Anything
+// quoted - a `column`, a 'string' or a "column" - is copied through as it is, so
+// a comma or parenthesis inside one neither splits the list nor unbalances the
+// call depth. A quote escaped by doubling it needs no special case: the first
+// closes the quoted run and the second opens the next one.
 func splitStatements(statement string) []string {
 	statements := make([]string, 0)
-	statementStack := []selectState{no_call}
+	depth := 0
+	var quote rune
 	statementBuilder := strings.Builder{}
 
 	for _, c := range statement {
-		switch c {
-		case '`':
-			if len(statementStack) > 0 && statementStack[len(statementStack)-1] == param_name {
-				statementStack = statementStack[:len(statementStack)-1]
-			} else {
-				statementStack = append(statementStack, param_name)
+		switch {
+		case quote != 0:
+			if c == quote {
+				quote = 0
 			}
-			statementBuilder.WriteRune(c)
-			break
-		case '(':
-			if len(statementStack) > 0 && statementStack[len(statementStack)-1] != param_name {
-				statementStack = append(statementStack, in_call)
+		case c == '`' || c == '\'' || c == '"':
+			quote = c
+		case c == '(':
+			depth++
+		case c == ')':
+			if depth > 0 {
+				depth--
 			}
-			statementBuilder.WriteRune(c)
-			break
-		case ')':
-			if len(statementStack) > 0 && statementStack[len(statementStack)-1] != param_name {
-				statementStack = statementStack[:len(statementStack)-1]
-			}
-			statementBuilder.WriteRune(c)
-			break
-		case ',':
-			if len(statementStack) > 0 && statementStack[len(statementStack)-1] == no_call {
-				statements = append(statements, statementBuilder.String())
-				statementBuilder.Reset()
-			} else {
-				statementBuilder.WriteRune(c)
-			}
-			break
-		default:
-			statementBuilder.WriteRune(c)
+		case c == ',' && depth == 0:
+			statements = append(statements, statementBuilder.String())
+			statementBuilder.Reset()
+			continue
 		}
+		statementBuilder.WriteRune(c)
 	}
 	if statementBuilder.Len() > 0 {
 		statements = append(statements, statementBuilder.String())

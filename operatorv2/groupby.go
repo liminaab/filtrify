@@ -378,7 +378,11 @@ func buildGroupByAggregates(cfg *GroupByConfiguration, headers []string, columnT
 	aggregates := make([]*groupByAggregate, 0, len(cfg.Select))
 	for _, h := range headers {
 		for i, sel := range headerSelectMap[h] {
-			expr, err := buildLiminaAggSelectStatement(sel, i)
+			alias := h
+			if i > 0 {
+				alias = h + strconv.Itoa(i)
+			}
+			expr, err := buildLiminaAggSelectStatement(sel, alias)
 			if err != nil {
 				return nil, err
 			}
@@ -387,10 +391,6 @@ func buildGroupByAggregates(cfg *GroupByConfiguration, headers []string, columnT
 			// and a SQL parse error to report. Name the real problem.
 			if len(expr) == 0 {
 				return nil, fmt.Errorf("unknown aggregation method “%s”", sel.Method)
-			}
-			alias := h
-			if i > 0 {
-				alias = h + strconv.Itoa(i)
 			}
 			expr = rewriteGroupByAgg(expr, sel, alias, ridCol, columnTypeMap)
 			// An aggregate named after a group-by column would collide with that
@@ -522,12 +522,16 @@ func groupByMedianExpr(arg string, colType types.CellDataType) string {
 }
 
 // buildLiminaAggSelectStatement writes one select-list entry for an
-// aggregation method in the lmnqlbridge dialect - method(`col`, ...) AS `col`,
-// suffixed with index past the first - or nothing when the method is not a
-// registered lmnqlbridge aggregate. It is v1's AggregateOperator builder;
-// rewriteGroupByAgg replaces the expressions whose DuckDB spelling would not
-// compute what v1 does.
-func buildLiminaAggSelectStatement(selectAgg *AggregateSelect, index int) (string, error) {
+// aggregation method in the lmnqlbridge dialect - method(`col`, ...) AS alias -
+// or nothing when the method is not a registered lmnqlbridge aggregate. It is
+// v1's AggregateOperator builder; rewriteGroupByAgg replaces the expressions
+// whose DuckDB spelling would not compute what v1 does.
+//
+// v1 takes the index and appends it after the closing backtick (`qty`1), which
+// DuckDB cannot parse once the backticks are translated. lmnagg and
+// weighted_average are not rewritten, so they keep this expression; the alias
+// is therefore quoted whole, the way rewriteGroupByAgg quotes it.
+func buildLiminaAggSelectStatement(selectAgg *AggregateSelect, alias string) (string, error) {
 	var sb strings.Builder
 	method := strings.ToLower(selectAgg.Method)
 	allOps := lmnqlbridge.GetOperators()
@@ -544,10 +548,8 @@ func buildLiminaAggSelectStatement(selectAgg *AggregateSelect, index int) (strin
 							sb.WriteString(",")
 						}
 					}
-					sb.WriteString(fmt.Sprintf(") AS `%s`", selectAgg.Columns[0]))
-					if index > 0 {
-						sb.WriteString(strconv.Itoa(index))
-					}
+					sb.WriteString(") AS ")
+					sb.WriteString(quoteGroupByIdent(alias))
 				}
 			}
 		}

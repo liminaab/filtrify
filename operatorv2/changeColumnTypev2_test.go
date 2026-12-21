@@ -1,9 +1,12 @@
 package operatorv2
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
+	"github.com/liminaab/filtrify/conversion"
+	"github.com/liminaab/filtrify/types"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -144,3 +147,79 @@ func TestTimeToStringKeepsPadding(t *testing.T) {
 		})
 	}
 }
+
+// TestUnsupportedConversionsNullTheCell covers the pairs with no conversion
+// function, such as a number to a time of day. v1 panics on them: it passes
+// the source value through unchanged and then type-asserts it to the target's
+// Go type. v2 writes a null for the cell and keeps the rest of the operation.
+func TestUnsupportedConversionsNullTheCell(t *testing.T) {
+	data := [][]string{
+		{"int", "long", "double", "bool", "date", "tod"},
+		{"1", "5000000000", "1.5", "true", "2021-01-02", "10:30:00"},
+		{"", "", "", "", "", ""},
+	}
+	ds, err := conversion.ConvertToTypedDatav2(data, true, true, nil, true)
+	if err != nil {
+		t.Fatalf("conversion failed: %v", err)
+	}
+	toDate, err := json.Marshal(&ChangeColumnTypeConfiguration{Columns: map[string]ConversionConfiguration{
+		"date": {TargetType: types.DateType},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, err := (&ChangeColumnTypeOperator{}).Transform(ds, string(toDate), nil)
+	ds.Release()
+	if err != nil {
+		t.Fatalf("date conversion failed: %v", err)
+	}
+	defer in.Release()
+
+	for _, tc := range []struct {
+		column string
+		source types.CellDataType
+		target types.CellDataType
+	}{
+		{"int", types.IntType, types.TimeOfDayType},
+		{"long", types.LongType, types.TimeOfDayType},
+		{"double", types.DoubleType, types.TimeOfDayType},
+		{"bool", types.BoolType, types.DateType},
+		{"bool", types.BoolType, types.TimeOfDayType},
+		{"date", types.DateType, types.TimeOfDayType},
+		{"tod", types.TimeOfDayType, types.IntType},
+		{"tod", types.TimeOfDayType, types.LongType},
+		{"tod", types.TimeOfDayType, types.DoubleType},
+		{"tod", types.TimeOfDayType, types.BoolType},
+		{"tod", types.TimeOfDayType, types.DateType},
+	} {
+		t.Run(tc.source.String()+" to "+tc.target.String(), func(t *testing.T) {
+			if got := conversion.FiltrifyType(in.GetColumn(tc.column).DataType()); got != tc.source {
+				t.Fatalf("column %q is %s, want %s", tc.column, got, tc.source)
+			}
+			for _, skip := range []*bool{nil, ptrTo(true), ptrTo(false)} {
+				cfg, err := json.Marshal(&ChangeColumnTypeConfiguration{Columns: map[string]ConversionConfiguration{
+					tc.column: {TargetType: tc.target, SkipConversionIfFails: skip},
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				out, err := (&ChangeColumnTypeOperator{}).Transform(in, string(cfg), nil)
+				if err != nil {
+					t.Fatalf("conversion failed: %v", err)
+				}
+				col := out.GetColumn(tc.column)
+				if got := conversion.FiltrifyType(col.DataType()); got != tc.target {
+					t.Errorf("column is %s, want %s", got, tc.target)
+				}
+				for r := range out.NumRows() {
+					if _, isNull := cellText(col, int(r)); !isNull {
+						t.Errorf("row %d is not null:\n%s", r, dumpDataSet(out))
+					}
+				}
+				out.Release()
+			}
+		})
+	}
+}
+
+func ptrTo[T any](v T) *T { return &v }

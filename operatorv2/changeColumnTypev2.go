@@ -83,7 +83,7 @@ func init() {
 	conversionMap[types.IntType][types.DoubleType] = intToDouble
 	conversionMap[types.IntType][types.BoolType] = intToBool
 	conversionMap[types.IntType][types.DateType] = intToDate
-	conversionMap[types.IntType][types.TimeOfDayType] = noopConversion
+	conversionMap[types.IntType][types.TimeOfDayType] = unsupportedConversion
 
 	// Long conversion functions
 	conversionMap[types.LongType] = make(map[types.CellDataType]conversionFunc)
@@ -94,7 +94,7 @@ func init() {
 	conversionMap[types.LongType][types.DoubleType] = longToDouble
 	conversionMap[types.LongType][types.BoolType] = longToBool
 	conversionMap[types.LongType][types.DateType] = longToDate
-	conversionMap[types.LongType][types.TimeOfDayType] = noopConversion
+	conversionMap[types.LongType][types.TimeOfDayType] = unsupportedConversion
 
 	// Double conversion functions
 	conversionMap[types.DoubleType] = make(map[types.CellDataType]conversionFunc)
@@ -105,7 +105,7 @@ func init() {
 	conversionMap[types.DoubleType][types.LongType] = doubleToLong
 	conversionMap[types.DoubleType][types.BoolType] = doubleToBool
 	conversionMap[types.DoubleType][types.DateType] = doubleToDate
-	conversionMap[types.DoubleType][types.TimeOfDayType] = noopConversion
+	conversionMap[types.DoubleType][types.TimeOfDayType] = unsupportedConversion
 
 	// Bool conversion functions
 	conversionMap[types.BoolType] = make(map[types.CellDataType]conversionFunc)
@@ -115,8 +115,8 @@ func init() {
 	conversionMap[types.BoolType][types.IntType] = boolToInt
 	conversionMap[types.BoolType][types.LongType] = boolToLong
 	conversionMap[types.BoolType][types.DoubleType] = boolToDouble
-	conversionMap[types.BoolType][types.DateType] = noopConversion
-	conversionMap[types.BoolType][types.TimeOfDayType] = noopConversion
+	conversionMap[types.BoolType][types.DateType] = unsupportedConversion
+	conversionMap[types.BoolType][types.TimeOfDayType] = unsupportedConversion
 
 	// String conversion functions
 	conversionMap[types.StringType] = make(map[types.CellDataType]conversionFunc)
@@ -138,18 +138,18 @@ func init() {
 	conversionMap[types.DateType][types.DoubleType] = dateToDouble
 	conversionMap[types.DateType][types.BoolType] = dateToBool
 	conversionMap[types.DateType][types.TimestampType] = dateToTime
-	conversionMap[types.DateType][types.TimeOfDayType] = noopConversion
+	conversionMap[types.DateType][types.TimeOfDayType] = unsupportedConversion
 
 	// Timeofday conversion functions
 	conversionMap[types.TimeOfDayType] = make(map[types.CellDataType]conversionFunc)
 	conversionMap[types.TimeOfDayType][types.TimeOfDayType] = noopConversion
 	conversionMap[types.TimeOfDayType][types.StringType] = timeofDayToString
-	conversionMap[types.TimeOfDayType][types.IntType] = noopConversion
-	conversionMap[types.TimeOfDayType][types.LongType] = noopConversion
-	conversionMap[types.TimeOfDayType][types.DoubleType] = noopConversion
-	conversionMap[types.TimeOfDayType][types.BoolType] = noopConversion
+	conversionMap[types.TimeOfDayType][types.IntType] = unsupportedConversion
+	conversionMap[types.TimeOfDayType][types.LongType] = unsupportedConversion
+	conversionMap[types.TimeOfDayType][types.DoubleType] = unsupportedConversion
+	conversionMap[types.TimeOfDayType][types.BoolType] = unsupportedConversion
 	conversionMap[types.TimeOfDayType][types.TimestampType] = timeofDayToTime
-	conversionMap[types.TimeOfDayType][types.DateType] = noopConversion
+	conversionMap[types.TimeOfDayType][types.DateType] = unsupportedConversion
 }
 
 // appendConverted writes a value produced by a conversionFunc into b, encoding
@@ -381,6 +381,15 @@ func (t *ChangeColumnTypeOperator) ValidateConfiguration(config string) (bool, e
 
 func noopConversion(input interface{}, config ConversionConfiguration) (interface{}, error) {
 	return input, nil
+}
+
+// unsupportedConversion is for the pairs with no meaningful conversion - a
+// number or a bool to a time of day, say. v1 maps them to noopConversion and
+// then type-asserts the source value to the target's Go type, which panics. An
+// arrow column cannot hold the source value either, so the cell is nulled, the
+// same as any other cell that will not convert.
+func unsupportedConversion(input interface{}, config ConversionConfiguration) (interface{}, error) {
+	return nil, fmt.Errorf("cannot convert %T to %s", input, config.TargetType)
 }
 
 func convertTimeToDate(t time.Time, config ConversionConfiguration) (time.Time, error) {
