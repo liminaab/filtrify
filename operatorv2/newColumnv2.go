@@ -3,10 +3,12 @@
 package operatorv2
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/liminaab/filtrify/operator"
 	"github.com/liminaab/filtrify/types"
 )
 
@@ -55,6 +57,12 @@ import (
 //   - tostring over a timestamp. v1 renders the time as its Unix milliseconds
 //     in Go's %g float form ("1.6095456e+12"); here it is the timestamp's text,
 //     the same form CONCAT and the result column use.
+//
+// A column the statement reads but the data does not have is NOT one of these:
+// it follows v1 exactly. v1 fails where qlbridge's planner reports the column
+// (v1MissingColumnError) and otherwise evaluates it as nil, which a missing
+// column's NULL reproduces (see translateNewColumnStatement). Column names match
+// exactly, as qlbridge looks them up, where DuckDB on its own would ignore case.
 //
 // Two further differences are not choices but consequences of the engine:
 //
@@ -107,6 +115,10 @@ func (t *NewColumnOperatorv2) Transform(dataset *types.DataSetv2, config string,
 func (t *NewColumnOperatorv2) addColumn(dataset *types.DataSetv2, typedConfig *NewColumnConfiguration) (*types.DataSetv2, error) {
 	headers, columnTypeMap := schemaHeadersAndTypeMap(dataset)
 
+	if err := v1MissingColumnError(headers, typedConfig); err != nil {
+		return nil, err
+	}
+
 	typedConfig, err := nameNewColumn(typedConfig, headers)
 	if err != nil {
 		return nil, err
@@ -126,6 +138,32 @@ func (t *NewColumnOperatorv2) addColumn(dataset *types.DataSetv2, typedConfig *N
 		skipTranslation:  true,
 		withSQLFunctions: true,
 	})
+}
+
+// v1MissingColumnError returns the error v1 reports for a statement that reads a
+// column the data does not have, or nil where v1 runs the statement. Whether v1
+// fails is decided by qlbridge's planner: it checks the source field of every
+// selected column that is not a function call or a literal, after a rewrite that
+// splits qualified names and folds some of them to lower case. Restating those
+// rules here is how v2 would drift from v1, so v1 plans the statement itself, over
+// one row with the dataset's column names and no values - the planner decides on
+// names alone. Going through v1's operator also takes the lock v1 holds around
+// qlbridge's schema registry, which is not safe for concurrent use. Any other
+// error of v1's is left to v2's own handling of the statement.
+func v1MissingColumnError(headers []string, config *NewColumnConfiguration) error {
+	configJSON, err := json.Marshal(config)
+	if err != nil {
+		return err
+	}
+	row := &types.DataRow{Columns: make([]*types.DataColumn, len(headers))}
+	for i, name := range headers {
+		row.Columns[i] = &types.DataColumn{ColumnName: name, CellValue: &types.CellValue{DataType: types.NilType}}
+	}
+	_, err = (&operator.NewColumnOperator{}).Transform(&types.DataSet{Rows: []*types.DataRow{row}}, string(configJSON), nil)
+	if err != nil && strings.Contains(err.Error(), "Missing Column in source") {
+		return err
+	}
+	return nil
 }
 
 // nameNewColumn gives a statement without an alias the name v1's engine would

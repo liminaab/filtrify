@@ -501,6 +501,7 @@ func translateNewColumnStatement(statement string, columnTypeMap map[string]type
 	if err != nil {
 		return "", err
 	}
+	columns := columnTypeMap
 	skeleton, idents, columnTypeMap := hideIdentifiers(skeleton, columnTypeMap)
 
 	// `||` is string concatenation in DuckDB and logical OR in qlbridge, so this
@@ -530,7 +531,45 @@ func translateNewColumnStatement(statement string, columnTypeMap map[string]type
 	skeleton = rewriteBoolOperands(skeleton)
 	skeleton = rewriteNewColumnFuncNames(skeleton)
 
-	return restoreSQLLiterals(restoreIdentifiers(skeleton, idents), literals), nil
+	return restoreSQLLiterals(restoreColumnReferences(skeleton, idents, columns), literals), nil
+}
+
+// aliasBeforeRe matches the AS an alias identifier follows.
+var aliasBeforeRe = regexp.MustCompile(`(?i)\bAS\s*$`)
+
+// restoreColumnReferences puts back the identifiers hideIdentifiers took out,
+// except that a column the data does not have becomes a NULL: qlbridge
+// evaluates a column it cannot find as nil, so v1 computes the statement over a
+// null there rather than failing (where v1 does fail, v1MissingColumnError has
+// already reported it). The rewrites have run by now and took the placeholder
+// for a column - an AND/OR operand goes through the truthy macro, which reads
+// the NULL as false the way qlbridge reads a nil. A name is looked up exactly,
+// as qlbridge does: `Currency` does not read a column called currency, which
+// DuckDB would bind to. An alias is a name the statement gives, not one it
+// reads, and is kept. So is the row key column: it is not user data and not a
+// column a statement can read, and a reference to it keeps failing as an
+// unknown column rather than reading a NULL.
+func restoreColumnReferences(skeleton string, idents []string, columns map[string]types.CellDataType) string {
+	var out strings.Builder
+	last := 0
+	for _, m := range identPlaceholderRe.FindAllStringSubmatchIndex(skeleton, -1) {
+		out.WriteString(skeleton[last:m[0]])
+		last = m[1]
+		idx, err := strconv.Atoi(skeleton[m[2]:m[3]])
+		if err != nil || idx < 0 || idx >= len(idents) {
+			out.WriteString(skeleton[m[0]:m[1]])
+			continue
+		}
+		ident := idents[idx]
+		name := unquoteDuckIdentifier(ident)
+		if _, isColumn := columns[name]; !isColumn && name != types.RowKeyColumnName && !aliasBeforeRe.MatchString(skeleton[:m[0]]) {
+			out.WriteString("NULL")
+			continue
+		}
+		out.WriteString(ident)
+	}
+	out.WriteString(skeleton[last:])
+	return out.String()
 }
 
 // identPlaceholderFmt stands in for a column name while the rewrites run. It
@@ -561,16 +600,6 @@ func hideIdentifiers(skeleton string, columnTypeMap map[string]types.CellDataTyp
 		return placeholder
 	})
 	return hidden, idents, typeMap
-}
-
-func restoreIdentifiers(skeleton string, idents []string) string {
-	return identPlaceholderRe.ReplaceAllStringFunc(skeleton, func(match string) string {
-		idx, err := strconv.Atoi(identPlaceholderRe.FindStringSubmatch(match)[1])
-		if err != nil || idx < 0 || idx >= len(idents) {
-			return match
-		}
-		return idents[idx]
-	})
 }
 
 // doubleQuotedToLiterals rewrites qlbridge's double-quoted strings as SQL's
