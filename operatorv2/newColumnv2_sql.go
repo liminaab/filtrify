@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/araddon/qlbridge/value"
 	"github.com/liminaab/filtrify/types"
 )
 
@@ -519,10 +520,15 @@ func translateNewColumnStatement(statement string, columnTypeMap map[string]type
 	skeleton = duckEqNullRe.ReplaceAllString(skeleton, `$1 IS NULL`)
 	skeleton = duckNotEqNullRe.ReplaceAllString(skeleton, `$1 IS NOT NULL`)
 
+	skeleton = rewriteTextLogicOperands(skeleton)
+	skeleton = rewriteTextTimeComparisons(skeleton, columnTypeMap)
+	skeleton = rewriteNumberTextComparisons(skeleton, columnTypeMap, literals)
 	skeleton = rewriteNullSafeEquality(skeleton)
 	skeleton = rewriteDottedFuncNames(skeleton)
 	skeleton = rewriteLmnAgg(skeleton, columnTypeMap)
 	skeleton = rewriteNewColumnConcat(skeleton)
+	skeleton = rewriteVariadicArithmetic(skeleton)
+	skeleton = rewriteIfelBranches(skeleton, columnTypeMap, literals)
 	skeleton = rewriteJoin(skeleton)
 	skeleton = rewriteVariadicBuiltins(skeleton, columnTypeMap)
 	skeleton = rewriteAbs(skeleton, columnTypeMap)
@@ -991,6 +997,507 @@ func rewriteNewColumnConcat(skeleton string) string {
 			`list_aggregate(list_filter([%s], y -> y IS NOT NULL AND y <> ''), 'string_agg', '')`,
 			strings.Join(rendered, ", "))
 	})
+}
+
+// variadicArithmeticFuncs are the arithmetic functions v1 folds over any number of
+// arguments - MULTIPLY(a, b, c) is a*b*c, and a null anywhere makes the result null.
+// MINUS and DIVIDE are not among them: v1 takes exactly two, and fails otherwise.
+var variadicArithmeticFuncs = []string{"multiply", "plus"}
+
+// rewriteVariadicArithmetic turns a call to one of variadicArithmeticFuncs with
+// more than two arguments into nested two-argument calls, left to right, which is
+// how v1 folds them; the two-argument macros then compute each step, with v1's
+// rule for a null. Arguments are rewritten first, so a nested call is folded too.
+func rewriteVariadicArithmetic(skeleton string) string {
+	for _, name := range variadicArithmeticFuncs {
+		skeleton = replaceFuncCall(skeleton, name, func(args string) string {
+			parts := splitStatements(rewriteVariadicArithmetic(args))
+			if len(parts) <= 2 {
+				return name + "(" + strings.Join(parts, ",") + ")"
+			}
+			folded := strings.TrimSpace(parts[0])
+			for _, p := range parts[1:] {
+				folded = name + "(" + folded + ", " + strings.TrimSpace(p) + ")"
+			}
+			return folded
+		})
+	}
+	return skeleton
+}
+
+// valueKind is what the translator can tell about the type of an operand before
+// DuckDB binds it: enough to see that two IFEL branches cannot share one type.
+type valueKind int
+
+const (
+	// kindUnknown is anything the translator cannot type: a function call, a
+	// column the data does not have. Nothing is rewritten on its account.
+	kindUnknown valueKind = iota
+	kindNull
+	kindEmptyText // the literal ''
+	kindText
+	kindNumber
+	kindTemporal
+	kindBool
+)
+
+// isTyped says whether a kind is a non-text value: one that DuckDB cannot put in a
+// column together with text.
+func (k valueKind) isTyped() bool {
+	return k == kindNumber || k == kindTemporal || k == kindBool
+}
+
+var (
+	literalOperandRe = regexp.MustCompile("^\x00L(\\d+)\x00$")
+	numberOperandRe  = regexp.MustCompile(`^-?\d+(?:\.\d+)?$`)
+	identOperandRe   = regexp.MustCompile("^\"\x00I\\d+\x00\"$")
+)
+
+func cellKind(t types.CellDataType) valueKind {
+	switch t {
+	case types.StringType:
+		return kindText
+	case types.IntType, types.LongType, types.DoubleType:
+		return kindNumber
+	case types.TimestampType, types.DateType, types.TimeOfDayType:
+		return kindTemporal
+	case types.BoolType:
+		return kindBool
+	}
+	return kindUnknown
+}
+
+// operandKind types one operand of the skeleton: a literal, a column, NULL, a value
+// already rendered as text, or an IFEL (by its branches).
+func operandKind(operand string, columnTypeMap map[string]types.CellDataType, literals []string) valueKind {
+	operand = strings.TrimSpace(operand)
+	lower := strings.ToLower(operand)
+	switch {
+	case lower == "null":
+		return kindNull
+	case lower == "true" || lower == "false":
+		return kindBool
+	case numberOperandRe.MatchString(operand):
+		return kindNumber
+	case strings.HasPrefix(lower, newColumnFuncPrefix+"text("):
+		return kindText
+	}
+	if m := literalOperandRe.FindStringSubmatch(operand); m != nil {
+		idx, err := strconv.Atoi(m[1])
+		if err != nil || idx >= len(literals) {
+			return kindUnknown
+		}
+		if literals[idx] == "''" {
+			return kindEmptyText
+		}
+		return kindText
+	}
+	if identOperandRe.MatchString(operand) {
+		if t, ok := columnTypeMap[unquoteDuckIdentifier(operand)]; ok {
+			return cellKind(t)
+		}
+		return kindUnknown
+	}
+	if strings.HasPrefix(lower, "ifel(") && strings.HasSuffix(operand, ")") {
+		if closing, ok := matchParen(operand, len("ifel")); ok && closing == len(operand)-1 {
+			parts := splitStatements(operand[len("ifel(") : len(operand)-1])
+			if len(parts) == 3 {
+				a, b := operandKind(parts[1], columnTypeMap, literals), operandKind(parts[2], columnTypeMap, literals)
+				switch {
+				case a == b:
+					return a
+				case a == kindNull || a == kindEmptyText:
+					return b
+				case b == kindNull || b == kindEmptyText:
+					return a
+				}
+			}
+		}
+	}
+	return kindUnknown
+}
+
+// rewriteIfelBranches gives IFEL's branches one type where v1 evaluates them row by
+// row and DuckDB's CASE needs a common one:
+//   - an empty text next to a number, a time or a boolean is a NULL: v1's empty
+//     branch comes out as a null there. Next to text it stays the empty text, which
+//     v1 compares as one;
+//   - text next to a number, a time or a boolean: v1 gives each row its own type,
+//     an Arrow column cannot, so both branches become text, rendered as v1 renders
+//     them (a timestamp branch so loses the formatter's date format, a number its
+//     decimal settings).
+//
+// Branches the translator cannot type are left as they are. Nested IFELs are
+// rewritten first, so an outer one sees what an inner one gives.
+func rewriteIfelBranches(skeleton string, columnTypeMap map[string]types.CellDataType, literals []string) string {
+	return replaceFuncCall(skeleton, "ifel", func(args string) string {
+		parts := splitStatements(rewriteIfelBranches(args, columnTypeMap, literals))
+		if len(parts) != 3 {
+			return "ifel(" + strings.Join(parts, ",") + ")"
+		}
+		cond, a, b := parts[0], strings.TrimSpace(parts[1]), strings.TrimSpace(parts[2])
+		ka, kb := operandKind(a, columnTypeMap, literals), operandKind(b, columnTypeMap, literals)
+		if ka == kindEmptyText && kb.isTyped() {
+			a, ka = "NULL", kindNull
+		}
+		if kb == kindEmptyText && ka.isTyped() {
+			b, kb = "NULL", kindNull
+		}
+		if (ka == kindText && kb.isTyped()) || (kb == kindText && ka.isTyped()) {
+			a = newColumnFuncPrefix + "text(" + a + ")"
+			b = newColumnFuncPrefix + "text(" + b + ")"
+		}
+		return "ifel(" + cond + ", " + a + ", " + b + ")"
+	})
+}
+
+// v1TimeFunc is the internal function that reads a text as a time the way v1 does
+// when it compares the text with one (see rewriteTextTimeComparisons). It is
+// registered with the functions of RegisterSQLFunction, under the reserved prefix
+// no caller can register.
+const v1TimeFunc = newColumnFuncPrefix + "v1time"
+
+func init() {
+	f := SQLFunction{
+		Args:   []types.CellDataType{types.StringType},
+		Result: types.TimestampType,
+		Fn: func(args []any) (any, error) {
+			text, ok := args[0].(string)
+			if !ok {
+				return nil, nil
+			}
+			// qlbridge's own conversion, which v1's comparison operators use
+			t, ok := value.ValueToTime(value.NewStringValue(text))
+			if !ok || t.IsZero() {
+				return nil, nil
+			}
+			return t.UTC(), nil
+		},
+	}
+	if err := checkSQLFunction(v1TimeFunc, f); err != nil {
+		panic(err)
+	}
+	sqlFunctions[v1TimeFunc] = f
+}
+
+// temporalFuncs are the statement functions whose result is a time. v1 holds the
+// result of dateFuncs as a date, which a text left of it does not compare with.
+var (
+	temporalFuncs = map[string]bool{
+		"today": true, "now": true, "plusdays": true, "plusbusdays": true,
+		"todate": true, "todatetime": true, "datetimeutc": true,
+	}
+	dateFuncs = map[string]bool{"today": true, "todate": true}
+)
+
+// comparisonOpRe matches a comparison operator at the start of a text.
+var comparisonOpRe = regexp.MustCompile(`^\s*(<=|>=|!=|<>|=|<|>)\s*`)
+
+// comparisonOpBeforeRe matches a comparison operator at the end of a text.
+var comparisonOpBeforeRe = regexp.MustCompile(`\s*(<=|>=|!=|<>|=|<|>)\s*$`)
+
+// rewriteTextTimeComparisons compares a text column with a time the way v1 does.
+// qlbridge reads the text as a time (value.ValueToTime) and compares; text it cannot
+// read - a repeated header row in a file, a format it does not know - does not
+// compare (a null here, so an IFEL over it takes the else branch). A null on one
+// side makes != true and every other comparison false. A text left of a date - a
+// date or time-of-day column, TODAY(), TODATE() - is not read at all, so only !=
+// over a null compares. DuckDB cannot compare text with a time, or fails on the
+// first value it cannot convert. The other side is a time when it is a time column
+// or a call to one of temporalFuncs; the text column is known by its type.
+func rewriteTextTimeComparisons(skeleton string, columnTypeMap map[string]types.CellDataType) string {
+	var out strings.Builder
+	last := 0
+	for _, m := range identPlaceholderRe.FindAllStringIndex(skeleton, -1) {
+		ident := skeleton[m[0]:m[1]]
+		if m[0] < last || columnTypeMap[unquoteDuckIdentifier(ident)] != types.StringType {
+			continue
+		}
+		asTime := v1TimeFunc + "(" + ident + ")"
+		if op := comparisonOpRe.FindStringSubmatch(skeleton[m[1]:]); op != nil {
+			operandStart := m[1] + len(op[0])
+			if n, isDate := temporalOperandAt(skeleton[operandStart:], columnTypeMap); n > 0 {
+				if isDate {
+					asTime = "CAST(NULL AS TIMESTAMP)"
+				}
+				operand := skeleton[operandStart : operandStart+n]
+				out.WriteString(skeleton[last:m[0]])
+				out.WriteString(v1TimeComparison(ident, asTime, op[1], operand, false))
+				last = operandStart + n
+				continue
+			}
+		}
+		if op := comparisonOpBeforeRe.FindStringSubmatch(skeleton[:m[0]]); op != nil {
+			operandEnd := m[0] - len(op[0])
+			if start := temporalOperandEndingAt(skeleton[:operandEnd], columnTypeMap); start >= last {
+				out.WriteString(skeleton[last:start])
+				out.WriteString(v1TimeComparison(ident, asTime, op[1], skeleton[start:operandEnd], true))
+				last = m[1]
+			}
+		}
+	}
+	out.WriteString(skeleton[last:])
+	return out.String()
+}
+
+// v1TimeComparison renders the comparison of the text column ident, read as asTime,
+// with a time operand; textRight puts the text on the right of op. v1 hands a null
+// cell to qlbridge as a nil value, which is unequal to anything and equal to another
+// nil, and orders against nothing. It compares only from the side of the nil, so a
+// time left of a null text answers nothing, not even to !=.
+func v1TimeComparison(ident, asTime, op, operand string, textRight bool) string {
+	left, right := asTime, operand
+	if textRight {
+		left, right = operand, asTime
+	}
+	nullSide := ident + " IS NULL OR " + operand + " IS NULL"
+	if textRight {
+		nullSide = operand + " IS NULL"
+	}
+	switch op {
+	case "!=", "<>":
+		return fmt.Sprintf("(CASE WHEN %s THEN true ELSE %s <> %s END)", nullSide, left, right)
+	case "=":
+		return fmt.Sprintf("(CASE WHEN %s THEN %s IS NULL AND %s IS NULL ELSE %s = %s END)",
+			nullSide, ident, operand, left, right)
+	}
+	return left + " " + op + " " + right
+}
+
+var (
+	identPlaceholderPrefixRe = regexp.MustCompile("^\"\x00I\\d+\x00\"")
+	identPlaceholderSuffixRe = regexp.MustCompile("\"\x00I\\d+\x00\"$")
+	funcCallStartRe          = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_.]*)\s*\(`)
+	funcNameEndRe            = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_.]*)\s*$`)
+)
+
+// temporalOperandAt returns the length of the time operand text starts with - a
+// time column or a call to one of temporalFuncs - or 0, and whether v1 holds it as
+// a date.
+func temporalOperandAt(text string, columnTypeMap map[string]types.CellDataType) (int, bool) {
+	if m := identPlaceholderPrefixRe.FindString(text); m != "" {
+		t := columnTypeMap[unquoteDuckIdentifier(m)]
+		if cellKind(t) != kindTemporal {
+			return 0, false
+		}
+		return len(m), t != types.TimestampType
+	}
+	m := funcCallStartRe.FindStringSubmatchIndex(text)
+	if m == nil {
+		return 0, false
+	}
+	name := strings.ToLower(text[m[2]:m[3]])
+	if !temporalFuncs[name] {
+		return 0, false
+	}
+	closing, ok := matchParen(text, m[1]-1)
+	if !ok {
+		return 0, false
+	}
+	return closing + 1, dateFuncs[name]
+}
+
+// temporalOperandEndingAt returns where the time operand text ends with starts, or
+// -1.
+func temporalOperandEndingAt(text string, columnTypeMap map[string]types.CellDataType) int {
+	if m := identPlaceholderSuffixRe.FindStringIndex(text); m != nil {
+		if cellKind(columnTypeMap[unquoteDuckIdentifier(text[m[0]:])]) != kindTemporal {
+			return -1
+		}
+		return m[0]
+	}
+	if !strings.HasSuffix(text, ")") {
+		return -1
+	}
+	depth := 0
+	for i := len(text) - 1; i >= 0; i-- {
+		switch text[i] {
+		case ')':
+			depth++
+		case '(':
+			depth--
+			if depth > 0 {
+				continue
+			}
+			m := funcNameEndRe.FindStringSubmatchIndex(text[:i])
+			if m == nil || !temporalFuncs[strings.ToLower(text[m[2]:m[3]])] {
+				return -1
+			}
+			return m[2]
+		}
+	}
+	return -1
+}
+
+// rewriteTextLogicOperands answers an OR or AND with a text operand the way v1 does:
+// with nothing, whatever the other operand is - an IFEL over it takes the else
+// branch, and an OR or AND around it reads it as false. A text there reads like a
+// second value to compare with (`c` == "GBP" OR "ZAR"), and DuckDB would try to
+// read it as a bool and fail. The null stands for that one OR or AND, with both its
+// operands, since TRUE OR NULL would still be true; AND binds tighter than OR, and
+// a run of either is read from the left, as in qlbridge. A text is an operand of OR
+// or AND when it stands on its own next to one: `c` == "GBP" OR ... compares it.
+func rewriteTextLogicOperands(skeleton string) string {
+	for {
+		start, end, ok := textLogicNode(skeleton)
+		if !ok {
+			return skeleton
+		}
+		skeleton = skeleton[:start] + " CAST(NULL AS BOOLEAN) " + skeleton[end:]
+	}
+}
+
+// textLogicNode returns the span of the first OR or AND in skeleton that has a
+// string literal for an operand, from its left operand to its right one.
+func textLogicNode(skeleton string) (int, int, bool) {
+	for _, m := range duckPlaceholderRe.FindAllStringIndex(skeleton, -1) {
+		before := strings.TrimRight(skeleton[:m[0]], " \t\n")
+		after := strings.TrimLeft(skeleton[m[1]:], " \t\n")
+		afterStart := len(skeleton) - len(after)
+		keywordBefore, keywordAfter := "", ""
+		if len(before) >= 3 && logicKeywordAt(skeleton, len(before)-3) == "AND" {
+			keywordBefore = "AND"
+		} else if len(before) >= 2 && logicKeywordAt(skeleton, len(before)-2) == "OR" {
+			keywordBefore = "OR"
+		}
+		keywordAfter = logicKeywordAt(skeleton, afterStart)
+		aloneBefore := keywordBefore != "" || before == "" || strings.HasSuffix(before, "(") || strings.HasSuffix(before, ",")
+		aloneAfter := keywordAfter != "" || after == "" || strings.HasPrefix(after, ")") ||
+			strings.HasPrefix(after, ",") || aliasAtRe.MatchString(" "+after)
+		if !aloneBefore || !aloneAfter {
+			continue
+		}
+		switch {
+		case keywordAfter == "AND" && keywordBefore != "AND", keywordAfter != "" && keywordBefore == "":
+			return m[0], logicOperandEnd(skeleton, afterStart+len(keywordAfter), keywordAfter), true
+		case keywordBefore != "":
+			return logicOperandStart(skeleton, len(before)-len(keywordBefore), keywordBefore), m[1], true
+		}
+	}
+	return 0, 0, false
+}
+
+// logicKeywordAt returns the OR or AND that is the whole word at skeleton[i:], or "".
+func logicKeywordAt(skeleton string, i int) string {
+	for _, keyword := range []string{"OR", "AND"} {
+		end := i + len(keyword)
+		if i < 0 || end > len(skeleton) || !strings.EqualFold(skeleton[i:end], keyword) {
+			continue
+		}
+		if (i == 0 || !isIdentByte(skeleton[i-1])) && (end == len(skeleton) || !isIdentByte(skeleton[end])) {
+			return keyword
+		}
+	}
+	return ""
+}
+
+// logicOperandStart returns where the left operand of the keyword at skeleton[at:]
+// starts: after the comma or parenthesis around it, or - for an AND - after an OR.
+func logicOperandStart(skeleton string, at int, keyword string) int {
+	depth := 0
+	for i := at - 1; i >= 0; i-- {
+		switch skeleton[i] {
+		case ')':
+			depth++
+		case '(', ',':
+			if depth == 0 {
+				return i + 1
+			}
+			if skeleton[i] == '(' {
+				depth--
+			}
+		default:
+			if depth == 0 && keyword == "AND" && logicKeywordAt(skeleton, i) == "OR" {
+				return i + len("OR")
+			}
+		}
+	}
+	return 0
+}
+
+// logicOperandEnd returns where the right operand of a keyword, starting at
+// skeleton[from:], ends: at the comma or parenthesis around it, the statement's
+// alias, the next OR, or - for an AND - the next AND.
+func logicOperandEnd(skeleton string, from int, keyword string) int {
+	depth := 0
+	for i := from; i < len(skeleton); i++ {
+		switch skeleton[i] {
+		case '(':
+			depth++
+		case ')', ',':
+			if depth == 0 {
+				return i
+			}
+			if skeleton[i] == ')' {
+				depth--
+			}
+		default:
+			if depth > 0 {
+				continue
+			}
+			next := logicKeywordAt(skeleton, i)
+			if next == "OR" || (keyword == "AND" && next == "AND") || aliasAtRe.MatchString(skeleton[i:]) {
+				return i
+			}
+		}
+	}
+	return len(skeleton)
+}
+
+// aliasAtRe matches the alias of a statement at the start of a text.
+var aliasAtRe = regexp.MustCompile(`(?i)^\s+AS\s`)
+
+// numberTextComparisonRe matches a comparison of two simple operands, as
+// rewriteNullSafeEquality does.
+var numberTextComparisonRe = regexp.MustCompile(`(` + duckSimpleOperand + `)\s*(!=|<>|=)\s*(` + duckSimpleOperand + `)`)
+
+// rewriteNumberTextComparisons answers a number column compared with text that is
+// not a number the way v1 does: = is a null for every row (an IFEL over it takes the
+// else branch), and != is true where the number is null and a null otherwise -
+// DuckDB would instead try to read the text as a number and fail. Text that reads as
+// a number is left to compare as a number.
+func rewriteNumberTextComparisons(skeleton string, columnTypeMap map[string]types.CellDataType, literals []string) string {
+	isNonNumericText := func(operand string) bool {
+		m := literalOperandRe.FindStringSubmatch(operand)
+		if m == nil {
+			return false
+		}
+		idx, err := strconv.Atoi(m[1])
+		if err != nil || idx >= len(literals) {
+			return false
+		}
+		text := strings.ReplaceAll(strings.Trim(literals[idx], "'"), "''", "'")
+		_, err = strconv.ParseFloat(strings.TrimSpace(text), 64)
+		return err != nil
+	}
+	var out strings.Builder
+	last := 0
+	for _, m := range numberTextComparisonRe.FindAllStringSubmatchIndex(skeleton, -1) {
+		before := strings.TrimRight(skeleton[:m[0]], " ")
+		after := strings.TrimLeft(skeleton[m[1]:], " ")
+		if bindsTighterThanComparison(before, after) {
+			continue
+		}
+		left, op, right := skeleton[m[2]:m[3]], skeleton[m[4]:m[5]], skeleton[m[6]:m[7]]
+		column := ""
+		switch {
+		case operandKind(left, columnTypeMap, literals) == kindNumber && identOperandRe.MatchString(left) && isNonNumericText(right):
+			column = left
+		case operandKind(right, columnTypeMap, literals) == kindNumber && identOperandRe.MatchString(right) && isNonNumericText(left):
+			column = right
+		default:
+			continue
+		}
+		out.WriteString(skeleton[last:m[0]])
+		if op == "=" {
+			out.WriteString("CAST(NULL AS BOOLEAN)")
+		} else {
+			out.WriteString("( " + column + " IS NULL OR NULL )")
+		}
+		last = m[1]
+	}
+	out.WriteString(skeleton[last:])
+	return out.String()
 }
 
 // replaceFuncCall rewrites every call to name through expand, which is handed

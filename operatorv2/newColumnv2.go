@@ -84,6 +84,11 @@ import (
 //     unknown function, as does count/avg/sum, which v1 cannot run either (it
 //     returns no rows).
 type NewColumnOperatorv2 struct {
+	// InRun marks a step v1 runs as one query with the NewColumn steps next to it
+	// (operator.CollectNewColumnBatch). That query checks a new column's name only
+	// against the names the run itself adds, so the step can add a column whose
+	// name an existing one has in another case; on its own, v1 refuses that.
+	InRun bool
 }
 
 // newColumnAggAlias is the alias the whole-table aggregate subquery is given
@@ -119,7 +124,7 @@ func (t *NewColumnOperatorv2) addColumn(dataset *types.DataSetv2, typedConfig *N
 		return nil, err
 	}
 
-	typedConfig, err := nameNewColumn(typedConfig, headers)
+	typedConfig, err := nameNewColumn(typedConfig, headers, t.InRun)
 	if err != nil {
 		return nil, err
 	}
@@ -168,9 +173,11 @@ func v1MissingColumnError(headers []string, config *NewColumnConfiguration) erro
 
 // nameNewColumn gives a statement without an alias the name v1's engine would
 // give it, so the column is called what v1 calls it rather than after the
-// expression DuckDB runs, and fails when the name is one of existing's. A
-// group-by statement can select several columns and is left to name its own.
-func nameNewColumn(config *NewColumnConfiguration, existing []string) (*NewColumnConfiguration, error) {
+// expression DuckDB runs, and fails when the name is one of existing's in any
+// case - in a run (NewColumnOperatorv2.InRun), only when it is exactly one of
+// them. A group-by statement can select several columns and is left to name its
+// own.
+func nameNewColumn(config *NewColumnConfiguration, existing []string, inRun bool) (*NewColumnConfiguration, error) {
 	if config.GroupBy == "" && findSelectedColumnName(config) == nil {
 		if name := qlbridgeColumnName(config.Statement); name != "" && !strings.Contains(name, "`") {
 			named := *config
@@ -181,7 +188,7 @@ func nameNewColumn(config *NewColumnConfiguration, existing []string) (*NewColum
 
 	if selectedColName := findSelectedColumnName(config); selectedColName != nil {
 		for _, h := range existing {
-			if strings.EqualFold(h, *selectedColName) {
+			if h == *selectedColName || (!inRun && strings.EqualFold(h, *selectedColName)) {
 				return nil, errors.New("column already exists")
 			}
 		}

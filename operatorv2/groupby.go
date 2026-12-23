@@ -347,11 +347,13 @@ var groupByNumericMethods = map[string]bool{
 // column each, in v1's order: the input's column order, and within a column the
 // order the selects were configured in.
 func buildGroupByAggregates(cfg *GroupByConfiguration, headers []string, columnTypeMap map[string]types.CellDataType, isGroupBy map[string]bool, ridCol string) ([]*groupByAggregate, error) {
-	headerSelectMap := make(map[string][]*AggregateSelect, len(cfg.Select))
-	for _, sel := range cfg.Select {
-		if sel == nil || len(sel.Columns) < 1 {
-			return nil, errors.New("invalid configuration")
-		}
+	// a select of a column the data does not have is left out, as in Aggregate
+	selects, err := selectsOnPresentColumns(cfg.Select, columnTypeMap)
+	if err != nil {
+		return nil, err
+	}
+	headerSelectMap := make(map[string][]*AggregateSelect, len(selects))
+	for _, sel := range selects {
 		for _, col := range sel.Columns {
 			colType, exists := columnTypeMap[col]
 			if !exists {

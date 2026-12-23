@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/liminaab/filtrify/operator"
 	"github.com/liminaab/filtrify/operatorv2"
 
 	"github.com/liminaab/filtrify/types"
@@ -71,10 +72,13 @@ func validateStepv2(step *types.TransformationStep) error {
 	return nil
 }
 
-func processTransformationv2(dataset *types.DataSetv2, step *types.TransformationStep, otherSets map[string]*types.DataSetv2) (*types.DataSetv2, error) {
+func processTransformationv2(dataset *types.DataSetv2, step *types.TransformationStep, otherSets map[string]*types.DataSetv2, inRun bool) (*types.DataSetv2, error) {
 	op, err := getOperatorv2(step)
 	if err != nil {
 		return nil, err
+	}
+	if newColumn, ok := op.(*operatorv2.NewColumnOperatorv2); ok {
+		newColumn.InRun = inRun
 	}
 	state, err := op.ValidateConfiguration(step.Configuration)
 	if err != nil {
@@ -132,8 +136,18 @@ func Transformv2(dataset *types.DataSetv2, transformations []*types.Transformati
 		return newData, nil
 	}
 
+	// v1 runs consecutive plain NewColumn steps as one query, which checks the new
+	// names differently (see NewColumnOperatorv2.InRun); runLeft counts down the
+	// steps of such a run.
+	runLeft := 0
 	for i, ts := range transformations {
-		next, err := processTransformationv2(newData, ts, otherSets)
+		if runLeft == 0 && ts.Operator == types.NewColumn {
+			if _, statements := operator.CollectNewColumnBatch(transformations[i:]); len(statements) > 1 {
+				runLeft = len(statements)
+			}
+		}
+		next, err := processTransformationv2(newData, ts, otherSets, runLeft > 0)
+		runLeft = max(runLeft-1, 0)
 		newData.Release()
 		if err != nil {
 			return nil, fmt.Errorf("could not apply transformation: %s (%s operator, step %d)", err.Error(), ts.Operator.String(), i)

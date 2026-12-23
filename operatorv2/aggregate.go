@@ -140,15 +140,43 @@ func buildAggregateQuery(cfg *AggregateConfiguration, headers []string, columnTy
 	return sb.String(), resultTypeMap, nil
 }
 
+// selectsOnPresentColumns returns the selects whose column the data has, dropping
+// the others, as v1 does: v1 builds its aggregates by walking the data's own
+// columns and looks each one up among the selects by its first column, so a select
+// of a column that is not there is never reached. When none is left, v1 fails, and
+// so does this, naming the first missing column. A select without columns is an
+// invalid configuration, as before.
+func selectsOnPresentColumns(selects []*AggregateSelect, columnTypeMap map[string]types.CellDataType) ([]*AggregateSelect, error) {
+	present := make([]*AggregateSelect, 0, len(selects))
+	missing := ""
+	for _, sel := range selects {
+		if sel == nil || len(sel.Columns) < 1 {
+			return nil, errors.New("invalid configuration")
+		}
+		if _, exists := columnTypeMap[sel.Columns[0]]; !exists {
+			if missing == "" {
+				missing = sel.Columns[0]
+			}
+			continue
+		}
+		present = append(present, sel)
+	}
+	if len(present) == 0 && missing != "" {
+		return nil, buildColumnNotExistsError(missing)
+	}
+	return present, nil
+}
+
 // buildAggregateColumns turns the select list into output columns, in v1's
 // order: the input's column order, and within a column the order the selects
 // were configured in.
 func buildAggregateColumns(cfg *AggregateConfiguration, headers []string, columnTypeMap map[string]types.CellDataType, ridCol string) ([]*aggregateColumn, error) {
-	headerSelectMap := make(map[string][]*AggregateSelect, len(cfg.Select))
-	for _, sel := range cfg.Select {
-		if sel == nil || len(sel.Columns) < 1 {
-			return nil, errors.New("invalid configuration")
-		}
+	selects, err := selectsOnPresentColumns(cfg.Select, columnTypeMap)
+	if err != nil {
+		return nil, err
+	}
+	headerSelectMap := make(map[string][]*AggregateSelect, len(selects))
+	for _, sel := range selects {
 		for _, col := range sel.Columns {
 			if _, exists := columnTypeMap[col]; !exists {
 				return nil, buildColumnNotExistsError(col)

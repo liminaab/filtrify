@@ -198,7 +198,8 @@ func queryDuckArrow(ctx context.Context, driverConn driver.Conn, q string, datas
 		return nil, err
 	}
 
-	source, err := withRowPositions(dataset)
+	names := newDuckColumnNames(dataset.Schema())
+	source, err := withRowPositions(dataset, names)
 	if err != nil {
 		return nil, err
 	}
@@ -246,18 +247,20 @@ func queryDuckArrow(ctx context.Context, driverConn driver.Conn, q string, datas
 		return nil, err
 	}
 
-	result, err := ar.QueryContext(ctx, q)
+	result, err := ar.QueryContext(ctx, names.rename(q))
 	if err != nil {
-		return nil, err
+		return nil, names.restoreError(err)
 	}
 	defer result.Release()
 
-	return duckResultToDataSet(result, existingColumnTypeMap)
+	out, err := duckResultToDataSet(result, existingColumnTypeMap, names)
+	return out, names.restoreError(err)
 }
 
 // withRowPositions returns dataset's table with duckRowPositionColumn appended,
-// numbering the rows in table order. The caller releases it.
-func withRowPositions(dataset *types.DataSetv2) (arrow.Table, error) {
+// numbering the rows in table order, and its columns under the names DuckDB is
+// given (see duckColumnNames). The caller releases it.
+func withRowPositions(dataset *types.DataSetv2, names *duckColumnNames) (arrow.Table, error) {
 	b := array.NewInt64Builder(types.Allocator)
 	defer b.Release()
 	n := dataset.NumRows()
@@ -281,9 +284,12 @@ func withRowPositions(dataset *types.DataSetv2) (arrow.Table, error) {
 	fields := make([]arrow.Field, 0, dataset.NumCols()+1)
 	for i := range dataset.NumCols() {
 		col := dataset.Column(int(i))
-		col.Retain()
-		cols = append(cols, *col)
-		fields = append(fields, col.Field())
+		f := col.Field()
+		if names != nil {
+			f.Name = duckColumnName(int(i))
+		}
+		cols = append(cols, *arrow.NewColumn(f, col.Data())) // retains the data
+		fields = append(fields, f)
 	}
 	cols = append(cols, *arrow.NewColumn(field, chunked)) // retains chunked
 	fields = append(fields, field)
@@ -638,7 +644,7 @@ func canonicalDuckResultType(dt arrow.DataType, existing types.CellDataType, has
 	return arrow.BinaryTypes.String
 }
 
-func duckResultToDataSet(reader array.RecordReader, existingColumnTypeMap map[string]types.CellDataType) (*types.DataSetv2, error) {
+func duckResultToDataSet(reader array.RecordReader, existingColumnTypeMap map[string]types.CellDataType, names *duckColumnNames) (*types.DataSetv2, error) {
 	// srcIdx[i] is the result column fields[i] is read from; the row positions
 	// are internal and never come back, even from a SELECT *
 	var fields []arrow.Field
@@ -647,9 +653,10 @@ func duckResultToDataSet(reader array.RecordReader, existingColumnTypeMap map[st
 		if f.Name == duckRowPositionColumn {
 			continue
 		}
-		existing, ok := existingColumnTypeMap[f.Name]
+		name := names.restore(f.Name)
+		existing, ok := existingColumnTypeMap[name]
 		fields = append(fields, arrow.Field{
-			Name:     f.Name,
+			Name:     name,
 			Type:     canonicalDuckResultType(f.Type, existing, ok),
 			Nullable: true,
 		})
