@@ -4,6 +4,7 @@ package filtrify_test
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -52,7 +53,8 @@ func TestNewColumnv2CaseVariantNameInARun(t *testing.T) {
 		steps     []*types.TransformationStep
 		wantV1Err bool
 		wantV2Err bool
-		// a GroupBy's group order is v1's map order, which differs from run to run
+		// a GroupBy's group order, and the order of the columns it does not group
+		// by, is v1's map order, which differs from run to run
 		anyOrder bool
 	}{
 		{
@@ -109,7 +111,7 @@ func TestNewColumnv2CaseVariantNameInARun(t *testing.T) {
 			defer outV2.Release()
 			want, got := renderRows(outV1), renderRows(rowsOf(t, outV2))
 			if tt.anyOrder {
-				require.ElementsMatch(t, want, got)
+				require.ElementsMatch(t, columnsInAnyOrder(want), columnsInAnyOrder(got))
 				return
 			}
 			require.Equal(t, want, got)
@@ -132,4 +134,15 @@ func renderRows(ds *types.DataSet) []string {
 		rows = append(rows, strings.Join(parts, "|"))
 	}
 	return rows
+}
+
+// columnsInAnyOrder sorts the columns of each row renderRows rendered.
+func columnsInAnyOrder(rows []string) []string {
+	sorted := make([]string, len(rows))
+	for i, r := range rows {
+		parts := strings.Split(r, "|")
+		slices.Sort(parts)
+		sorted[i] = strings.Join(parts, "|")
+	}
+	return sorted
 }
