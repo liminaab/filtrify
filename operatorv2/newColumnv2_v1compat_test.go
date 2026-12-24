@@ -315,17 +315,15 @@ func TestNewColumnV2ArithmeticWithText(t *testing.T) {
 	}
 }
 
-// TestNewColumnV2IfelNumberAndTime covers IFEL branches v1 gives a number on some
-// rows and a time or a text on others - including a branch that is a calculation,
-// which is a number. An Arrow column has one type, so both are text there.
-func TestNewColumnV2IfelNumberAndTime(t *testing.T) {
+// TestNewColumnV2IfelNumberAndText covers IFEL branches v1 gives a number on some
+// rows and a text on others - including a branch that is a calculation, which is a
+// number. An Arrow column has one type, so both are text there. A number next to a
+// time is a number (TestNumberOrTimeColumnThroughAggregate).
+func TestNewColumnV2IfelNumberAndText(t *testing.T) {
 	t.Parallel()
 	for _, statement := range []string{
-		"IFEL(`s` == 'abc', 5, `d`) AS `c`",
 		"IFEL(`s` == 'abc', MULTIPLY(`n`,2), `s`) AS `c`",
 		"IFEL(`s` == 'abc', `n` * 2, `s`) AS `c`",
-		// project 235 "Export - Positions - Analyst - T-1"
-		"IFEL(`s` = \"abc\",9999999999999999999999999,`d`) AS `c`",
 		// projects 4, 91 "ACA Mirabella Positions"
 		"IFEL(`s`==\"abc\",`t`,IFEL(`s`!=\"x\" AND `s`=\"12\",`n`,MULTIPLY(`n`,0.01))) AS `c`",
 	} {
@@ -363,19 +361,22 @@ func TestNewColumnV2ConcatNumberText(t *testing.T) {
 	}
 }
 
-// TestNewColumnV2DottedColumnName covers a column name with one dot that is no
-// column of the data: qlbridge reads it as table.column and so reads the column
-// after the dot - `instruments.CurrencyBase` is CurrencyBase. A name that is a
-// column is read as itself; with two dots, or nothing after the dot, the column is
-// missing (newColumnv2_missing_test.go). Projects written against a dataset with
-// prefixed names run on one without them.
+// TestNewColumnV2DottedColumnName covers a dotted column name that is no column of
+// the data: qlbridge reads it as table.column, splitting at the first dot, and so
+// reads the column after it - `instruments.CurrencyBase` is CurrencyBase,
+// `instruments.CustomClassification.RISK_CLASS` is CustomClassification.RISK_CLASS.
+// A name that is a column is read as itself; where nothing after the first dot is a
+// column, the column is missing (newColumnv2_missing_test.go). Projects written
+// against a dataset with prefixed names run on one without them, as after a Lookup
+// that removes the dataset prefix.
 func TestNewColumnV2DottedColumnName(t *testing.T) {
 	t.Parallel()
 	data := [][]string{
-		{"InstrumentType", "CurrencyBase", "CurrencyQuote", "CompanyName", "x.y", "y"},
-		{"FX Forward", "EUR", "USD", "", "dotted", "plain"},
-		{"Equity Option", "", "", "Cadence Design Systems Inc", "", "p2"},
-		{"Cash Account", "SEK", "", "", "d3", ""},
+		{"InstrumentType", "CurrencyBase", "CurrencyQuote", "CompanyName", "x.y", "y",
+			"CustomClassification.RISK_CLASS", "RiskClassFromInstrumentType"},
+		{"FX Forward", "EUR", "USD", "", "dotted", "plain", "", "Foreign Exchange"},
+		{"Equity Option", "", "", "Cadence Design Systems Inc", "", "p2", "Equity", ""},
+		{"Cash Account", "SEK", "", "", "d3", "", "", "Cash/Money Market"},
 	}
 	for _, statement := range []string{
 		"`instruments.CurrencyBase` AS `c`",
@@ -386,6 +387,12 @@ func TestNewColumnV2DottedColumnName(t *testing.T) {
 		"CONCAT(`instruments.CurrencyBase`,`instruments.CurrencyQuote`) AS `c`",
 		"IFEL(ISBLANK(`InstrumentFields.CompanyName`), 'b', 'nb') AS `c`",
 		"`y` AS `instruments.y`",
+		"CONCAT(`q.x.y`, '-') AS `c`",
+		"IFEL(ISBLANK(`instruments.x.y`), 'b', 'nb') AS `c`",
+		"CONCAT(`a.b.y`, '-') AS `c`",
+		// projects 202, 259-291 "Positions - ...", after a Lookup on instruments that drops the prefix
+		"IFEL(ISBLANK(`instruments.CustomClassification.RISK_CLASS`),      `RiskClassFromInstrumentType`," +
+			"      `instruments.CustomClassification.RISK_CLASS`) AS `c`",
 		// project 233 "Export - Instruments", over the INSTRUMENTS driver's own names
 		"IFEL(`InstrumentFields.InstrumentType`==\"Cash Account\",\n     `InstrumentFields.Currency`,\n" +
 			"     IFEL(`InstrumentFields.InstrumentType`==\"FX Forward\" OR `InstrumentFields.InstrumentType`==\"FX Swap\",\n" +

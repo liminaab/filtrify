@@ -637,15 +637,17 @@ func hideIdentifiers(skeleton string, columnTypeMap map[string]types.CellDataTyp
 }
 
 // resolveColumnName returns the column a statement's name reads, the way qlbridge
-// finds it: the column of that name, or - for a name with one dot that is no
-// column, which qlbridge reads as table.column - the column after the dot, so
-// `instruments.CurrencyBase` reads CurrencyBase. Otherwise the name is returned as
-// it is, and is a missing column.
+// finds it: the column of that name, or - for a dotted name that is no column,
+// which qlbridge reads as table.column split at the first dot - the column after
+// that dot, so `instruments.CurrencyBase` reads CurrencyBase and
+// `instruments.CustomClassification.RISK_CLASS` reads CustomClassification.RISK_CLASS.
+// Otherwise the name is returned as it is, and is a missing column.
 func resolveColumnName(name string, columns map[string]types.CellDataType) string {
-	if _, ok := columns[name]; ok || strings.Count(name, ".") != 1 {
+	dot := strings.Index(name, ".")
+	if _, ok := columns[name]; ok || dot < 0 {
 		return name
 	}
-	column := name[strings.Index(name, ".")+1:]
+	column := name[dot+1:]
 	if _, ok := columns[column]; ok && column != "" {
 		return column
 	}
@@ -1285,10 +1287,15 @@ func rewriteAbsOfText(skeleton string, columnTypeMap map[string]types.CellDataTy
 //   - an empty text next to a number, a time or a boolean is a NULL: v1's empty
 //     branch comes out as a null there. Next to text it stays the empty text, which
 //     v1 compares as one;
-//   - text next to a number, a time or a boolean, or two of those next to each
-//     other: v1 gives each row its own type, an Arrow column cannot, so both
-//     branches become text, rendered as v1 renders them (a timestamp branch so
-//     loses the formatter's date format, a number its decimal settings).
+//   - a number next to a time: v1 gives each row its own type, an Arrow column
+//     cannot, so both become a number, the time as Unix milliseconds - which is
+//     how v1's aggregators and arithmetic read a time. A statement giving a
+//     placeholder number on some rows and a time on others is written for an
+//     aggregate over it (a mincol, then a ChangeColumnType from milliseconds);
+//   - text next to a number, a time or a boolean, or a boolean next to a number
+//     or a time: both branches become text, rendered as v1 renders them (a
+//     timestamp branch so loses the formatter's date format, a number its decimal
+//     settings).
 //
 // Branches the translator cannot type are left as they are. Nested IFELs are
 // rewritten first, so an outer one sees what an inner one gives.
@@ -1306,12 +1313,24 @@ func rewriteIfelBranches(skeleton string, columnTypeMap map[string]types.CellDat
 		if kb == kindEmptyText && ka.isTyped() {
 			b, kb = "NULL", kindNull
 		}
+		if (ka == kindNumber && kb == kindTemporal) || (ka == kindTemporal && kb == kindNumber) {
+			return "ifel(" + cond + ", " + asV1Number(a, ka) + ", " + asV1Number(b, kb) + ")"
+		}
 		if (ka == kindText && kb.isTyped()) || (kb == kindText && ka.isTyped()) || (ka.isTyped() && kb.isTyped() && ka != kb) {
 			a = newColumnFuncPrefix + "text(" + a + ")"
 			b = newColumnFuncPrefix + "text(" + b + ")"
 		}
 		return "ifel(" + cond + ", " + a + ", " + b + ")"
 	})
+}
+
+// asV1Number reads an IFEL branch of kind as a number, the way v1's aggregators and
+// arithmetic read a value: a time as its Unix milliseconds.
+func asV1Number(branch string, kind valueKind) string {
+	if kind == kindTemporal {
+		return "CAST(epoch_ms(CAST(" + branch + " AS TIMESTAMP)) AS DOUBLE)"
+	}
+	return "CAST(" + branch + " AS DOUBLE)"
 }
 
 // v1TimeFunc is the internal function that reads a text as a time the way v1 does
