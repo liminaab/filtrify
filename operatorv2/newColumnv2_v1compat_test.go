@@ -219,3 +219,184 @@ func TestNewColumnV2VariadicArithmetic(t *testing.T) {
 		})
 	}
 }
+
+// newColumnTextNumbersData has a text column that holds numbers and a word, next to
+// a number column and a timestamp, each with a gap.
+var newColumnTextNumbersData = [][]string{
+	{"s", "n", "t", "d"},
+	{"abc", "-1.5", "2.5", "2026-06-19T00:00:00Z"},
+	{"x", "", "-3", ""},
+	{"", "2", "", "2020-01-01T00:00:00Z"},
+	{"12", "7", "abc", "2030-01-01T00:00:00Z"},
+}
+
+// TestNewColumnV2TrailingComma covers a comma after a call's last argument, which
+// v1 ignores. DuckDB takes one too, but not with a line break before the
+// parenthesis.
+func TestNewColumnV2TrailingComma(t *testing.T) {
+	t.Parallel()
+	for _, statement := range []string{
+		"IFEL(`s` == 'abc', 1, 2,) AS `c`",
+		"IFEL(ISBLANK(`n`), `s`, `t`,\n) AS `c`",
+		"CONCAT(`s`, '-',\n   ) AS `c`",
+		// projects 127, 202, 203, 209, 226, 228, ... "Positions - ..." building InstrumentId
+		"IFEL(`s`==\"Cash Account\",\n     `s`,\n     IFEL(`s`==\"FX Forward\" OR `s`==\"FX Swap\",\n" +
+			"         CONCAT(`s`,`t`, \"_\", `d`),\n         IFEL(ISBLANK(`n`),\n              IFEL(ISBLANK(`t`),\n" +
+			"                   `s`,\n                   `t`\n                   ),\n              `s`,\n             )\n" +
+			"         )\n     )\n\n\n\n AS `c`",
+	} {
+		t.Run(statement, func(t *testing.T) {
+			t.Parallel()
+			assertSameNewColumnOutcome(t, newColumnTextNumbersData, statement)
+		})
+	}
+}
+
+// TestNewColumnV2IsEmpty covers ISEMPTY, which is no function in v1: every call
+// answers nothing, so an IFEL over it takes the else branch. DuckDB has no such
+// function and fails.
+func TestNewColumnV2IsEmpty(t *testing.T) {
+	t.Parallel()
+	for _, statement := range []string{
+		"IFEL(ISEMPTY(`s`),0,1) AS `c`",
+		// projects 154, 155 "Data Quality - Completeness - ..."
+		"IFEL(ISEMPTY(`n`),0,1) AS `c`",
+	} {
+		t.Run(statement, func(t *testing.T) {
+			t.Parallel()
+			assertSameNewColumnOutcome(t, newColumnTextNumbersData, statement)
+		})
+	}
+}
+
+// TestNewColumnV2AbsOfText covers ABS over text, which v1 answers with nothing,
+// even where the text is a number; over an IFEL, each row by the branch it takes.
+// DuckDB has no abs for text and fails.
+func TestNewColumnV2AbsOfText(t *testing.T) {
+	t.Parallel()
+	for _, statement := range []string{
+		"ABS(`t`) AS `c`",
+		"ABS(\"-2.5\") AS `c`",
+		"ABS(`n`) AS `c`",
+		"ABS(IFEL(`s` == 'abc', `t`, `n`)) AS `c`",
+		// projects 3, 5, 90 "ACA Mirabella Transactions"
+		"ABS(IFEL(ISBLANK(`n`),\"0\",`n`))\n AS `c`",
+	} {
+		t.Run(statement, func(t *testing.T) {
+			t.Parallel()
+			assertSameNewColumnOutcome(t, newColumnTextNumbersData, statement)
+		})
+	}
+}
+
+// TestNewColumnV2ArithmeticWithText covers + - * / over a text column, which v1
+// reads as a number next to a number - nothing where the text is not one - and
+// answers with nothing next to another text. DuckDB has no arithmetic over text
+// and fails.
+func TestNewColumnV2ArithmeticWithText(t *testing.T) {
+	t.Parallel()
+	for _, statement := range []string{
+		"`n` + `t` AS `c`",
+		"`t` + `n` AS `c`",
+		"`n` - `t` AS `c`",
+		"`n` * `t` AS `c`",
+		"`t` * 2 AS `c`",
+		"`t` + `t` AS `c`",
+		"MULTIPLY(`t`, 2) AS `c`",
+		"PLUS(`n`, `t`) AS `c`",
+		"MINUS(`t`, `t`) AS `c`",
+		// projects 163, 166 "HSBC - Contract Positions"
+		"`n`+`t`+`n` AS `c`",
+	} {
+		t.Run(statement, func(t *testing.T) {
+			t.Parallel()
+			assertSameNewColumnOutcome(t, newColumnTextNumbersData, statement)
+		})
+	}
+}
+
+// TestNewColumnV2IfelNumberAndTime covers IFEL branches v1 gives a number on some
+// rows and a time or a text on others - including a branch that is a calculation,
+// which is a number. An Arrow column has one type, so both are text there.
+func TestNewColumnV2IfelNumberAndTime(t *testing.T) {
+	t.Parallel()
+	for _, statement := range []string{
+		"IFEL(`s` == 'abc', 5, `d`) AS `c`",
+		"IFEL(`s` == 'abc', MULTIPLY(`n`,2), `s`) AS `c`",
+		"IFEL(`s` == 'abc', `n` * 2, `s`) AS `c`",
+		// project 235 "Export - Positions - Analyst - T-1"
+		"IFEL(`s` = \"abc\",9999999999999999999999999,`d`) AS `c`",
+		// projects 4, 91 "ACA Mirabella Positions"
+		"IFEL(`s`==\"abc\",`t`,IFEL(`s`!=\"x\" AND `s`=\"12\",`n`,MULTIPLY(`n`,0.01))) AS `c`",
+	} {
+		t.Run(statement, func(t *testing.T) {
+			t.Parallel()
+			assertSameNewColumnOutcomeMixed(t, newColumnTextNumbersData, statement)
+		})
+	}
+}
+
+// TestNewColumnV2ConcatNumberText covers a number CONCAT joins, which v1 writes
+// the way Go's %v does: from a million up, and below 0.0001, in exponent form
+// (2932300 is 2.9323e+06). DuckDB writes it in full. A key built this way is often
+// matched against other data, so it has to come out as v1's.
+func TestNewColumnV2ConcatNumberText(t *testing.T) {
+	t.Parallel()
+	data := [][]string{
+		{"s", "p", "q"},
+		{"a", "29323", "2932300.5"},
+		{"b", "2.5", "999999"},
+		{"c", "0.000001", "1234567"},
+		{"d", "", "12"},
+	}
+	for _, statement := range []string{
+		"CONCAT(`s`, '_', `q`) AS `c`",
+		"CONCAT(`s`, '_', `p`) AS `c`",
+		"CONCAT(`s`, '_', MULTIPLY(`q`, 2)) AS `c`",
+		// project 52, building the key of a trade
+		"CONCAT(`s`,\"_\",ROUND(MULTIPLY(100,`p`),0)) AS `c`",
+	} {
+		t.Run(statement, func(t *testing.T) {
+			t.Parallel()
+			assertSameNewColumnOutcome(t, data, statement)
+		})
+	}
+}
+
+// TestNewColumnV2DottedColumnName covers a column name with one dot that is no
+// column of the data: qlbridge reads it as table.column and so reads the column
+// after the dot - `instruments.CurrencyBase` is CurrencyBase. A name that is a
+// column is read as itself; with two dots, or nothing after the dot, the column is
+// missing (newColumnv2_missing_test.go). Projects written against a dataset with
+// prefixed names run on one without them.
+func TestNewColumnV2DottedColumnName(t *testing.T) {
+	t.Parallel()
+	data := [][]string{
+		{"InstrumentType", "CurrencyBase", "CurrencyQuote", "CompanyName", "x.y", "y"},
+		{"FX Forward", "EUR", "USD", "", "dotted", "plain"},
+		{"Equity Option", "", "", "Cadence Design Systems Inc", "", "p2"},
+		{"Cash Account", "SEK", "", "", "d3", ""},
+	}
+	for _, statement := range []string{
+		"`instruments.CurrencyBase` AS `c`",
+		"`x.y` AS `c`",
+		"`q.y` AS `c`",
+		"`.y` AS `c`",
+		"`a.b.y` AS `c`",
+		"CONCAT(`instruments.CurrencyBase`,`instruments.CurrencyQuote`) AS `c`",
+		"IFEL(ISBLANK(`InstrumentFields.CompanyName`), 'b', 'nb') AS `c`",
+		"`y` AS `instruments.y`",
+		// project 233 "Export - Instruments", over the INSTRUMENTS driver's own names
+		"IFEL(`InstrumentFields.InstrumentType`==\"Cash Account\",\n     `InstrumentFields.Currency`,\n" +
+			"     IFEL(`InstrumentFields.InstrumentType`==\"FX Forward\" OR `InstrumentFields.InstrumentType`==\"FX Swap\",\n" +
+			"          CONCAT(`instruments.CurrencyBase`,`instruments.CurrencyQuote`),\n" +
+			"          IFEL(`InstrumentFields.InstrumentType`==\"Index Option\" OR `InstrumentFields.InstrumentType`==\"Future Option\",\n" +
+			"              `instruments.BloombergIdentifier`,\n              IFEL(ISBLANK(`InstrumentFields.CompanyName`),\n" +
+			"                   `InstrumentId`,\n                   `InstrumentFields.CompanyName`\n              )\n          )\n     )\n)\n AS `c`",
+	} {
+		t.Run(statement, func(t *testing.T) {
+			t.Parallel()
+			assertSameNewColumnOutcome(t, data, statement)
+		})
+	}
+}

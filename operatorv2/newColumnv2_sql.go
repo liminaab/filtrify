@@ -520,6 +520,10 @@ func translateNewColumnStatement(statement string, columnTypeMap map[string]type
 	skeleton = duckEqNullRe.ReplaceAllString(skeleton, `$1 IS NULL`)
 	skeleton = duckNotEqNullRe.ReplaceAllString(skeleton, `$1 IS NOT NULL`)
 
+	skeleton = trailingCommaRe.ReplaceAllString(skeleton, ")")
+	skeleton = replaceFuncCall(skeleton, "isempty", func(string) string { return "CAST(NULL AS BOOLEAN)" })
+	skeleton = wideIntegerRe.ReplaceAllString(skeleton, "${1}${2}e0")
+
 	skeleton = rewriteTextLogicOperands(skeleton)
 	skeleton = rewriteTextTimeComparisons(skeleton, columnTypeMap)
 	skeleton = rewriteNumberTextComparisons(skeleton, columnTypeMap, literals)
@@ -528,6 +532,8 @@ func translateNewColumnStatement(statement string, columnTypeMap map[string]type
 	skeleton = rewriteLmnAgg(skeleton, columnTypeMap)
 	skeleton = rewriteNewColumnConcat(skeleton)
 	skeleton = rewriteVariadicArithmetic(skeleton)
+	skeleton = rewriteTextArithmetic(skeleton, columnTypeMap)
+	skeleton = rewriteAbsOfText(skeleton, columnTypeMap, literals)
 	skeleton = rewriteIfelBranches(skeleton, columnTypeMap, literals)
 	skeleton = rewriteJoin(skeleton)
 	skeleton = rewriteVariadicBuiltins(skeleton, columnTypeMap)
@@ -539,6 +545,18 @@ func translateNewColumnStatement(statement string, columnTypeMap map[string]type
 
 	return restoreSQLLiterals(restoreColumnReferences(skeleton, idents, columns), literals), nil
 }
+
+var (
+	// trailingCommaRe matches a comma after a call's last argument, which v1
+	// ignores. DuckDB takes one too, but not with a line break before the
+	// parenthesis.
+	trailingCommaRe = regexp.MustCompile(`,\s*\)`)
+
+	// wideIntegerRe matches an integer literal too wide for 64 bits. v1 reads every
+	// number literal as a float, so 9999999999999999999999999 is 1e25 there (and
+	// renders as 10000000000000000000000000); DuckDB would read it as a HUGEINT.
+	wideIntegerRe = regexp.MustCompile(`(^|[^\w.\x00])(\d{19,})\b`)
+)
 
 // aliasBeforeRe matches the AS an alias identifier follows.
 var aliasBeforeRe = regexp.MustCompile(`(?i)\bAS\s*$`)
@@ -588,7 +606,8 @@ const identPlaceholderFmt = "\"\x00I%d\x00\""
 var identPlaceholderRe = regexp.MustCompile(`"\x00I(\d+)\x00"`)
 
 // hideIdentifiers swaps every quoted identifier in skeleton for a placeholder
-// and returns the identifiers in placeholder order. The returned type map is
+// and returns the identifiers in placeholder order, each one that reads a column
+// under the name of the column it reads (resolveColumnName). The returned type map is
 // columnTypeMap with each placeholder added under its column's type, so the
 // rewrites that pick an expansion by column type still can.
 func hideIdentifiers(skeleton string, columnTypeMap map[string]types.CellDataType) (string, []string, map[string]types.CellDataType) {
@@ -597,15 +616,40 @@ func hideIdentifiers(skeleton string, columnTypeMap map[string]types.CellDataTyp
 	for k, v := range columnTypeMap {
 		typeMap[k] = v
 	}
-	hidden := duckQuotedIdentRe.ReplaceAllStringFunc(skeleton, func(ident string) string {
+	var out strings.Builder
+	last := 0
+	for _, m := range duckQuotedIdentRe.FindAllStringIndex(skeleton, -1) {
+		ident := skeleton[m[0]:m[1]]
+		if !aliasBeforeRe.MatchString(skeleton[:m[0]]) {
+			ident = quoteDuckIdentifier(resolveColumnName(unquoteDuckIdentifier(ident), columnTypeMap))
+		}
 		placeholder := fmt.Sprintf(identPlaceholderFmt, len(idents))
 		if colType, ok := columnTypeMap[unquoteDuckIdentifier(ident)]; ok {
 			typeMap[unquoteDuckIdentifier(placeholder)] = colType
 		}
 		idents = append(idents, ident)
-		return placeholder
-	})
-	return hidden, idents, typeMap
+		out.WriteString(skeleton[last:m[0]])
+		out.WriteString(placeholder)
+		last = m[1]
+	}
+	out.WriteString(skeleton[last:])
+	return out.String(), idents, typeMap
+}
+
+// resolveColumnName returns the column a statement's name reads, the way qlbridge
+// finds it: the column of that name, or - for a name with one dot that is no
+// column, which qlbridge reads as table.column - the column after the dot, so
+// `instruments.CurrencyBase` reads CurrencyBase. Otherwise the name is returned as
+// it is, and is a missing column.
+func resolveColumnName(name string, columns map[string]types.CellDataType) string {
+	if _, ok := columns[name]; ok || strings.Count(name, ".") != 1 {
+		return name
+	}
+	column := name[strings.Index(name, ".")+1:]
+	if _, ok := columns[column]; ok && column != "" {
+		return column
+	}
+	return name
 }
 
 // doubleQuotedToLiterals rewrites qlbridge's double-quoted strings as SQL's
@@ -976,9 +1020,10 @@ func rewriteAbs(skeleton string, columnTypeMap map[string]types.CellDataType) st
 //
 // DuckDB's own concat would be close but not equal: v1's drops an argument that
 // renders as the empty string, which is why callers write a trailing ” as a
-// no-op, and renders a float the way strconv does rather than with a trailing
-// ".0". list_filter removes the empty arguments and lmnfn_text fixes the
-// rendering; a null is dropped by both implementations.
+// no-op, and writes a float the way Go's %v does - from a million up in exponent
+// form, 2932300 as 2.9323e+06 - where DuckDB writes it in full. list_filter
+// removes the empty arguments, v1NumberTextFunc writes a float and lmnfn_text
+// anything else; a null is dropped by both implementations.
 func rewriteNewColumnConcat(skeleton string) string {
 	return replaceFuncCall(skeleton, "concat", func(args string) string {
 		parts := splitStatements(args)
@@ -988,7 +1033,9 @@ func rewriteNewColumnConcat(skeleton string) string {
 			if p == "" {
 				continue
 			}
-			rendered = append(rendered, fmt.Sprintf("%stext(%s)", newColumnFuncPrefix, p))
+			rendered = append(rendered, fmt.Sprintf(
+				"CASE WHEN typeof(%s) IN ('DOUBLE', 'FLOAT') OR typeof(%s) LIKE 'DECIMAL%%' THEN %s(try_cast(%s AS DOUBLE)) ELSE %stext(%s) END",
+				p, p, v1NumberTextFunc, p, newColumnFuncPrefix, p))
 		}
 		if len(rendered) == 0 {
 			return "''"
@@ -1049,7 +1096,7 @@ func (k valueKind) isTyped() bool {
 
 var (
 	literalOperandRe = regexp.MustCompile("^\x00L(\\d+)\x00$")
-	numberOperandRe  = regexp.MustCompile(`^-?\d+(?:\.\d+)?$`)
+	numberOperandRe  = regexp.MustCompile(`^-?\d+(?:\.\d+)?(?:e0)?$`)
 	identOperandRe   = regexp.MustCompile("^\"\x00I\\d+\x00\"$")
 )
 
@@ -1068,7 +1115,7 @@ func cellKind(t types.CellDataType) valueKind {
 }
 
 // operandKind types one operand of the skeleton: a literal, a column, NULL, a value
-// already rendered as text, or an IFEL (by its branches).
+// already rendered as text, a calculation, or an IFEL (by its branches).
 func operandKind(operand string, columnTypeMap map[string]types.CellDataType, literals []string) valueKind {
 	operand = strings.TrimSpace(operand)
 	lower := strings.ToLower(operand)
@@ -1081,6 +1128,8 @@ func operandKind(operand string, columnTypeMap map[string]types.CellDataType, li
 		return kindNumber
 	case strings.HasPrefix(lower, newColumnFuncPrefix+"text("):
 		return kindText
+	case isCalculation(operand):
+		return kindNumber
 	}
 	if m := literalOperandRe.FindStringSubmatch(operand); m != nil {
 		idx, err := strconv.Atoi(m[1])
@@ -1117,15 +1166,129 @@ func operandKind(operand string, columnTypeMap map[string]types.CellDataType, li
 	return kindUnknown
 }
 
+// arithmeticFuncs are the statement functions that compute a number.
+var arithmeticFuncs = map[string]bool{
+	"plus": true, "minus": true, "multiply": true, "divide": true, "abs": true, "round": true,
+	"floorx": true, "sumx": true, "average": true, "weighted_average": true,
+}
+
+// isCalculation says whether operand is a number computed from others: a call to
+// one of arithmeticFuncs, or + - * / at its top level with no comparison or logic
+// next to them.
+func isCalculation(operand string) bool {
+	if m := funcCallStartRe.FindStringSubmatchIndex(operand); m != nil {
+		if closing, ok := matchParen(operand, m[1]-1); ok && closing == len(operand)-1 {
+			return arithmeticFuncs[strings.ToLower(operand[m[2]:m[3]])]
+		}
+	}
+	if strings.HasPrefix(strings.ToUpper(operand), "TRY_CAST(") && strings.HasSuffix(strings.ToUpper(operand), " AS DOUBLE)") {
+		return true
+	}
+	depth, arithmetic := 0, false
+	for i := 0; i < len(operand); i++ {
+		switch c := operand[i]; c {
+		case '(':
+			depth++
+		case ')':
+			depth--
+		case '\x00':
+			// a placeholder: skip to its end
+			if end := strings.IndexByte(operand[i+1:], '\x00'); end >= 0 {
+				i += end + 1
+			}
+		case '+', '*', '/', '-':
+			if depth == 0 && i > 0 {
+				arithmetic = true
+			}
+		case '<', '>', '=', '!', '|':
+			if depth == 0 {
+				return false
+			}
+		}
+	}
+	return arithmetic && logicKeywordRe.FindString(operand) == ""
+}
+
+var logicKeywordRe = regexp.MustCompile(`(?i)\b(?:OR|AND|NOT|IS)\b`)
+
+// rewriteTextArithmetic reads a text column given to + - * / as a number, the way v1
+// does next to a number - a text that is not one gives a null - and answers with a
+// null where both operands are text. DuckDB has no arithmetic over text and fails.
+// The functions (PLUS, MULTIPLY, ...) already convert their arguments.
+func rewriteTextArithmetic(skeleton string, columnTypeMap map[string]types.CellDataType) string {
+	isText := func(ident string) bool { return columnTypeMap[unquoteDuckIdentifier(ident)] == types.StringType }
+	var out strings.Builder
+	last := 0
+	for _, m := range identPlaceholderRe.FindAllStringIndex(skeleton, -1) {
+		ident := skeleton[m[0]:m[1]]
+		if !isText(ident) {
+			continue
+		}
+		before := strings.TrimRight(skeleton[:m[0]], " \t\n")
+		after := strings.TrimLeft(skeleton[m[1]:], " \t\n")
+		var partners []string
+		if op := arithmeticOpBeforeRe.FindString(before); op != "" {
+			partners = append(partners, identPlaceholderSuffixRe.FindString(strings.TrimRight(before[:len(before)-len(op)], " \t\n")))
+		}
+		if op := arithmeticOpAfterRe.FindString(after); op != "" {
+			partners = append(partners, identPlaceholderPrefixRe.FindString(strings.TrimLeft(after[len(op):], " \t\n")))
+		}
+		if len(partners) == 0 {
+			continue
+		}
+		allText := true
+		for _, p := range partners {
+			allText = allText && p != "" && isText(p)
+		}
+		out.WriteString(skeleton[last:m[0]])
+		if allText {
+			out.WriteString("CAST(NULL AS DOUBLE)")
+		} else {
+			out.WriteString("TRY_CAST(" + ident + " AS DOUBLE)")
+		}
+		last = m[1]
+	}
+	out.WriteString(skeleton[last:])
+	return out.String()
+}
+
+var (
+	arithmeticOpBeforeRe = regexp.MustCompile(`[-+*/]$`)
+	arithmeticOpAfterRe  = regexp.MustCompile(`^[-+*/]`)
+)
+
+// rewriteAbsOfText answers ABS over text with a null, the way v1 does - even a
+// text that is a number - and over an IFEL row by row, by the branch the row takes:
+// ABS goes into both branches, before the branches are given one type. DuckDB has
+// no abs for text and fails.
+func rewriteAbsOfText(skeleton string, columnTypeMap map[string]types.CellDataType, literals []string) string {
+	return replaceFuncCall(skeleton, "abs", func(arg string) string {
+		arg = strings.TrimSpace(rewriteAbsOfText(arg, columnTypeMap, literals))
+		if strings.HasPrefix(strings.ToLower(arg), "ifel(") {
+			if closing, ok := matchParen(arg, len("ifel")); ok && closing == len(arg)-1 {
+				if parts := splitStatements(arg[len("ifel(") : len(arg)-1]); len(parts) == 3 {
+					return "ifel(" + parts[0] + ", " +
+						rewriteAbsOfText("abs("+parts[1]+")", columnTypeMap, literals) + ", " +
+						rewriteAbsOfText("abs("+parts[2]+")", columnTypeMap, literals) + ")"
+				}
+			}
+		}
+		if k := operandKind(arg, columnTypeMap, literals); k == kindText || k == kindEmptyText {
+			return "CAST(NULL AS DOUBLE)"
+		}
+		return "abs(" + arg + ")"
+	})
+}
+
 // rewriteIfelBranches gives IFEL's branches one type where v1 evaluates them row by
 // row and DuckDB's CASE needs a common one:
 //   - an empty text next to a number, a time or a boolean is a NULL: v1's empty
 //     branch comes out as a null there. Next to text it stays the empty text, which
 //     v1 compares as one;
-//   - text next to a number, a time or a boolean: v1 gives each row its own type,
-//     an Arrow column cannot, so both branches become text, rendered as v1 renders
-//     them (a timestamp branch so loses the formatter's date format, a number its
-//     decimal settings).
+//   - text next to a number, a time or a boolean, or two of those next to each
+//     other: v1 gives each row its own type, an Arrow column cannot, so both
+//     branches become text, rendered as v1 renders them (a timestamp branch so
+//     loses the formatter's date format, a number its decimal settings).
 //
 // Branches the translator cannot type are left as they are. Nested IFELs are
 // rewritten first, so an outer one sees what an inner one gives.
@@ -1143,7 +1306,7 @@ func rewriteIfelBranches(skeleton string, columnTypeMap map[string]types.CellDat
 		if kb == kindEmptyText && ka.isTyped() {
 			b, kb = "NULL", kindNull
 		}
-		if (ka == kindText && kb.isTyped()) || (kb == kindText && ka.isTyped()) {
+		if (ka == kindText && kb.isTyped()) || (kb == kindText && ka.isTyped()) || (ka.isTyped() && kb.isTyped() && ka != kb) {
 			a = newColumnFuncPrefix + "text(" + a + ")"
 			b = newColumnFuncPrefix + "text(" + b + ")"
 		}
@@ -1178,6 +1341,28 @@ func init() {
 		panic(err)
 	}
 	sqlFunctions[v1TimeFunc] = f
+}
+
+// v1NumberTextFunc is the internal function that writes a float the way v1's
+// CONCAT does (qlbridge's NumberValue.ToString, Go's %v).
+const v1NumberTextFunc = newColumnFuncPrefix + "v1num"
+
+func init() {
+	f := SQLFunction{
+		Args:   []types.CellDataType{types.DoubleType},
+		Result: types.StringType,
+		Fn: func(args []any) (any, error) {
+			v, ok := args[0].(float64)
+			if !ok {
+				return nil, nil
+			}
+			return fmt.Sprintf("%v", v), nil
+		},
+	}
+	if err := checkSQLFunction(v1NumberTextFunc, f); err != nil {
+		panic(err)
+	}
+	sqlFunctions[v1NumberTextFunc] = f
 }
 
 // temporalFuncs are the statement functions whose result is a time. v1 holds the

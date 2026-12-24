@@ -52,6 +52,8 @@ func TestNewColumnv2CaseVariantNameInARun(t *testing.T) {
 		steps     []*types.TransformationStep
 		wantV1Err bool
 		wantV2Err bool
+		// a GroupBy's group order is v1's map order, which differs from run to run
+		anyOrder bool
 	}{
 		{
 			name: "project 128 steps 11-12, then reading both",
@@ -62,8 +64,9 @@ func TestNewColumnv2CaseVariantNameInARun(t *testing.T) {
 			},
 		},
 		{
-			name:  "project 128 steps 11-12, then a group by (step 16)",
-			steps: []*types.TransformationStep{newColumnStep(t, fxRate), newColumnStep(t, sideConverter), firstOfEach},
+			name:     "project 128 steps 11-12, then a group by (step 16)",
+			steps:    []*types.TransformationStep{newColumnStep(t, fxRate), newColumnStep(t, sideConverter), firstOfEach},
+			anyOrder: true,
 		},
 		{
 			name:  "second in the run",
@@ -104,7 +107,12 @@ func TestNewColumnv2CaseVariantNameInARun(t *testing.T) {
 			}
 			require.NoError(t, errV2)
 			defer outV2.Release()
-			require.Equal(t, renderRows(outV1), renderRows(rowsOf(t, outV2)))
+			want, got := renderRows(outV1), renderRows(rowsOf(t, outV2))
+			if tt.anyOrder {
+				require.ElementsMatch(t, want, got)
+				return
+			}
+			require.Equal(t, want, got)
 		})
 	}
 }
