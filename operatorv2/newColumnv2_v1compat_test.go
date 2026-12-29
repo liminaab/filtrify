@@ -407,3 +407,27 @@ func TestNewColumnV2DottedColumnName(t *testing.T) {
 		})
 	}
 }
+
+// TestNewColumnV2Modulus covers %, which qlbridge takes over integers: a float
+// operand is truncated first, so 1.5 % 2 is 1.
+func TestNewColumnV2Modulus(t *testing.T) {
+	t.Parallel()
+	data := [][]string{
+		{"f", "i"},
+		{"1.5", "7"},
+		{"2.5", "-5"},
+		{"", "4"},
+		{"-7.25", ""},
+	}
+	for _, statement := range []string{
+		"`f` % 2 AS `c`",
+		"`i` % 3 AS `c`",
+		"`i` % `f` AS `c`",
+		"IFEL(`f` % 2 == 1,1,0) AS `c`",
+	} {
+		t.Run(statement, func(t *testing.T) {
+			t.Parallel()
+			assertSameNewColumnRows(t, data, statement)
+		})
+	}
+}

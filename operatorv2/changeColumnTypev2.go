@@ -138,7 +138,7 @@ func init() {
 	conversionMap[types.DateType][types.DoubleType] = dateToDouble
 	conversionMap[types.DateType][types.BoolType] = dateToBool
 	conversionMap[types.DateType][types.TimestampType] = dateToTime
-	conversionMap[types.DateType][types.TimeOfDayType] = unsupportedConversion
+	conversionMap[types.DateType][types.TimeOfDayType] = dateToTimeofDay
 
 	// Timeofday conversion functions
 	conversionMap[types.TimeOfDayType] = make(map[types.CellDataType]conversionFunc)
@@ -220,7 +220,7 @@ func appendConverted(b array.Builder, v interface{}) error {
 
 // convertColumn returns an owned reference: the caller must Release the
 // returned column once it has been handed off (or discard it on error).
-func (t *ChangeColumnTypeOperator) convertColumn(col *arrow.Column, config ConversionConfiguration) (arrow.Column, error) {
+func (t *ChangeColumnTypeOperator) convertColumn(col *arrow.Column, config ConversionConfiguration, kinds []string) (arrow.Column, error) {
 	nullType := (&arrow.NullType{}).ID()
 	if col.DataType().ID() == nullType {
 		col.Retain() // the caller releases every column it gets back
@@ -249,9 +249,10 @@ func (t *ChangeColumnTypeOperator) convertColumn(col *arrow.Column, config Conve
 		}
 	}()
 
+	row := 0
 	for _, chunk := range col.Data().Chunks() {
 		theBuilder.Reserve(chunk.Len())
-		for i := 0; i < chunk.Len(); i++ {
+		for i := 0; i < chunk.Len(); i, row = i+1, row+1 {
 			if chunk.IsNull(i) {
 				theBuilder.AppendNull()
 				continue
@@ -260,7 +261,13 @@ func (t *ChangeColumnTypeOperator) convertColumn(col *arrow.Column, config Conve
 			if err != nil {
 				return *col, err
 			}
-			convertedData, err := conversionF(sourceData, config)
+			rowConversion := conversionF
+			if row < len(kinds) {
+				if value, kindType, ok := asV1Kind(sourceData, kinds[row]); ok && kindType != sourceFiltrifyType {
+					sourceData, rowConversion = value, conversionMap[kindType][config.TargetType]
+				}
+			}
+			convertedData, err := rowConversion(sourceData, config)
 			// A cell that will not convert costs that one cell and nothing more -
 			// the operation does not fail. v1 reaches this by a longer route: its
 			// per-cell convertColumn hands the error back to TransformInternal,
@@ -302,13 +309,24 @@ func (t *ChangeColumnTypeOperator) convertColumn(col *arrow.Column, config Conve
 }
 
 // TransformInternal converts the configured columns, keeping every row's key.
+// A column with a kind column (see kindColumnPrefix) is converted row by row from
+// the type v1 gives each row, and its kind column is dropped: the converted
+// column has one type.
 func (t *ChangeColumnTypeOperator) TransformInternal(dataset *types.DataSetv2, typedConfig *ChangeColumnTypeConfiguration) (*types.DataSetv2, error) {
-	return keepRowKeys(dataset, func(dataset *types.DataSetv2) (*types.DataSetv2, error) {
-		return t.convertColumns(dataset, typedConfig)
+	kinds := make(map[string][]string)
+	consumed := make(map[string]bool, len(typedConfig.Columns))
+	for name := range typedConfig.Columns {
+		consumed[name] = true
+		if k := rowKinds(dataset, name); k != nil {
+			kinds[name] = k
+		}
+	}
+	return keepRowKeysExcept(dataset, consumed, func(dataset *types.DataSetv2) (*types.DataSetv2, error) {
+		return t.convertColumns(dataset, typedConfig, kinds)
 	})
 }
 
-func (t *ChangeColumnTypeOperator) convertColumns(dataset *types.DataSetv2, typedConfig *ChangeColumnTypeConfiguration) (*types.DataSetv2, error) {
+func (t *ChangeColumnTypeOperator) convertColumns(dataset *types.DataSetv2, typedConfig *ChangeColumnTypeConfiguration, kinds map[string][]string) (*types.DataSetv2, error) {
 	newColumns := make([]arrow.Column, dataset.NumCols())
 	// every column in newColumns is an owned reference - NewTable takes its own,
 	// so we hand ours back once we are done (or on the way out if we fail)
@@ -329,7 +347,7 @@ func (t *ChangeColumnTypeOperator) convertColumns(dataset *types.DataSetv2, type
 			built++
 			continue
 		}
-		convertedColumn, err := t.convertColumn(curCol, config)
+		convertedColumn, err := t.convertColumn(curCol, config, kinds[curColName])
 		if err != nil {
 			return nil, err
 		}
@@ -626,6 +644,13 @@ func dateToTime(input interface{}, config ConversionConfiguration) (interface{},
 	}
 	computedDateTime := time.Date(convertedInput.Year(), convertedInput.Month(), convertedInput.Day(), selectedTime.Hour(), selectedTime.Minute(), selectedTime.Second(), selectedTime.Nanosecond(), time.UTC)
 	return computedDateTime.In(selectedLocation), nil
+}
+
+// dateToTimeofDay keeps the date's clock, midnight, as v1 keeps the date's value
+// as it is; no timezone applies.
+func dateToTimeofDay(input interface{}, config ConversionConfiguration) (interface{}, error) {
+	d := input.(time.Time)
+	return time.Date(0, 0, 0, d.Hour(), d.Minute(), d.Second(), d.Nanosecond(), time.UTC), nil
 }
 
 func dateToString(input interface{}, config ConversionConfiguration) (interface{}, error) {
@@ -956,4 +981,64 @@ func stringToLong(input interface{}, config ConversionConfiguration) (interface{
 func stringToDouble(input interface{}, config ConversionConfiguration) (interface{}, error) {
 	convertedInput := input.(string)
 	return commonStringToNumeric(convertedInput, config)
+}
+
+// asV1Kind reads a cell of a column with a kind column as the type its row has in
+// v1: kind is the row's label, v the cell as the column holds it (a number or a
+// time rendered as text, a Long or a time held as a Double). It reports false
+// where the row has no kind or the cell does not read as it.
+func asV1Kind(v interface{}, kind string) (interface{}, types.CellDataType, bool) {
+	text, isText := v.(string)
+	switch kind {
+	case kindLabelLong:
+		switch n := v.(type) {
+		case string:
+			if i, err := strconv.ParseInt(n, 10, 64); err == nil {
+				return i, types.LongType, true
+			}
+		case float64:
+			return int64(n), types.LongType, true
+		case int32:
+			return int64(n), types.LongType, true
+		case int64:
+			return n, types.LongType, true
+		}
+	case kindLabelDouble:
+		switch n := v.(type) {
+		case string:
+			if f, err := strconv.ParseFloat(n, 64); err == nil {
+				return f, types.DoubleType, true
+			}
+		case float64:
+			return n, types.DoubleType, true
+		case int32:
+			return float64(n), types.DoubleType, true
+		case int64:
+			return float64(n), types.DoubleType, true
+		}
+	case kindLabelText:
+		if isText {
+			return text, types.StringType, true
+		}
+	case kindLabelBool:
+		if b, err := strconv.ParseBool(text); isText && err == nil {
+			return b, types.BoolType, true
+		}
+	case kindLabelTime:
+		switch tv := v.(type) {
+		case float64:
+			return time.UnixMilli(int64(tv)).UTC(), types.TimestampType, true
+		case string:
+			if ts, err := time.Parse(time.RFC3339, tv); err == nil {
+				return ts.UTC(), types.TimestampType, true
+			}
+			if d, err := time.Parse(time.DateOnly, tv); err == nil {
+				return d, types.DateType, true
+			}
+			if tod, err := time.Parse(time.TimeOnly, tv); err == nil {
+				return tod, types.TimeOfDayType, true
+			}
+		}
+	}
+	return nil, types.NilType, false
 }

@@ -73,7 +73,15 @@ func (t *AggregateOperator) aggregate(dataset *types.DataSetv2, typedConfig *Agg
 	if err != nil {
 		return nil, err
 	}
-	return executeSQLQueryDuck(query, dataset, resultTypeMap)
+	return executeAggregateQuery(query, dataset, resultTypeMap)
+}
+
+// executeAggregateQuery runs an Aggregate or GroupBy query, with the internal
+// SQL functions registered when the query reads a text column as a number.
+func executeAggregateQuery(query string, dataset *types.DataSetv2, resultTypeMap map[string]types.CellDataType) (*types.DataSetv2, error) {
+	return executeSQLQueryDuckWith(query, dataset, resultTypeMap, duckQueryOptions{
+		withSQLFunctions: strings.Contains(query, v1NumberFunc),
+	})
 }
 
 // aggregateColumn is one aggregate in the output: its name, its expression and
@@ -282,12 +290,15 @@ func v1AggregateResultType(method string, colType types.CellDataType) types.Cell
 }
 
 // aggregateNumericArg is how v1's numeric aggregators read col: numbers as
-// themselves, a timestamp as Unix milliseconds, anything else as no value.
+// themselves, text that reads as a number as that number (a CSV column of numbers
+// is text), a timestamp as Unix milliseconds, anything else as no value.
 func aggregateNumericArg(col string, columnTypeMap map[string]types.CellDataType) string {
 	ref := quoteDuckIdentifier(col)
 	switch columnTypeMap[col] {
 	case types.IntType, types.LongType, types.DoubleType:
 		return fmt.Sprintf("CAST(%s AS DOUBLE)", ref)
+	case types.StringType:
+		return fmt.Sprintf("%s(%s)", v1NumberFunc, ref)
 	case types.TimestampType:
 		return fmt.Sprintf("CAST(epoch_ms(%s) AS DOUBLE)", ref)
 	}

@@ -147,6 +147,7 @@ var newColumnv2Macros = append([]string{
 	duckAsTimestamp,
 	duckTruthy,
 	duckEmptyToNull,
+	duckModulus,
 }, buildNewColumnMacros()...)
 
 // newColumnMacroBodies is each lmnqlbridge function's DuckDB expansion, keyed by
@@ -229,9 +230,12 @@ var newColumnMacroBodies = map[string]string{
 	// the then branch for anything else - including 0, '0', '' and the text
 	// 'false', which are values rather than false. try_cast only runs for an
 	// actual boolean, so a text or number condition never has to convert.
-	"ifel(c, a, b)": `CASE WHEN c IS NULL THEN b
-		WHEN typeof(c) = 'BOOLEAN' AND NOT try_cast(c AS BOOLEAN) THEN b
-		ELSE a END`,
+	// Each argument appears once in the expansion: DuckDB inlines a macro argument
+	// at every reference, so an argument written twice doubles a nested IFEL's size
+	// per level. The condition is read once, through a lambda over a one-element
+	// list.
+	"ifel(c, a, b)": `CASE WHEN list_transform([c], lambda v: v IS NULL OR (typeof(v) = 'BOOLEAN' AND NOT try_cast(v AS BOOLEAN)))[1]
+		THEN b ELSE a END`,
 	// v1's EVAL returns its argument untouched; it exists only to group a
 	// condition in the qlbridge parser.
 	"eval(x)": `x`,
@@ -494,13 +498,27 @@ var (
 // comparing a column against the text '&&' or 'contains' is data, not operators -
 // and are put back last.
 func translateNewColumnStatement(statement string, columnTypeMap map[string]types.CellDataType) (string, error) {
+	translated, _, err := translateNewColumn(statement, columnTypeMap, false)
+	return translated, err
+}
+
+// translateNewColumnKinds translates a statement into the expression of its kind
+// column (see kindColumnPrefix): the statement's IFEL tree with every branch
+// replaced by the kind label of the type v1 gives it, under the same conditions.
+// It reports false when the statement needs none - it is not an IFEL, or every
+// branch it can type has the same kind.
+func translateNewColumnKinds(statement string, columnTypeMap map[string]types.CellDataType) (string, bool, error) {
+	return translateNewColumn(statement, columnTypeMap, true)
+}
+
+func translateNewColumn(statement string, columnTypeMap map[string]types.CellDataType, kinds bool) (string, bool, error) {
 	statement, err := doubleQuotedToLiterals(statement)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	skeleton, literals, err := extractSQLLiterals(statement)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	columns := columnTypeMap
 	skeleton, idents, columnTypeMap := hideIdentifiers(skeleton, columnTypeMap)
@@ -524,8 +542,10 @@ func translateNewColumnStatement(statement string, columnTypeMap map[string]type
 	skeleton = replaceFuncCall(skeleton, "isempty", func(string) string { return "CAST(NULL AS BOOLEAN)" })
 	skeleton = wideIntegerRe.ReplaceAllString(skeleton, "${1}${2}e0")
 
+	skeleton, literals = rewriteTextOrderings(skeleton, columnTypeMap, literals)
 	skeleton = rewriteTextLogicOperands(skeleton)
 	skeleton = rewriteTextTimeComparisons(skeleton, columnTypeMap)
+	skeleton = rewriteTextNumberComparisons(skeleton, columnTypeMap, literals)
 	skeleton = rewriteNumberTextComparisons(skeleton, columnTypeMap, literals)
 	skeleton = rewriteNullSafeEquality(skeleton)
 	skeleton = rewriteDottedFuncNames(skeleton)
@@ -533,8 +553,16 @@ func translateNewColumnStatement(statement string, columnTypeMap map[string]type
 	skeleton = rewriteNewColumnConcat(skeleton)
 	skeleton = rewriteVariadicArithmetic(skeleton)
 	skeleton = rewriteTextArithmetic(skeleton, columnTypeMap)
+	skeleton = rewriteModulus(skeleton, columnTypeMap)
 	skeleton = rewriteAbsOfText(skeleton, columnTypeMap, literals)
 	skeleton = rewriteIfelBranches(skeleton, columnTypeMap, literals)
+	if kinds {
+		var mixed bool
+		skeleton, literals, mixed = ifelKindSkeleton(skeleton, columnTypeMap, literals)
+		if !mixed {
+			return "", false, nil
+		}
+	}
 	skeleton = rewriteJoin(skeleton)
 	skeleton = rewriteVariadicBuiltins(skeleton, columnTypeMap)
 	skeleton = rewriteAbs(skeleton, columnTypeMap)
@@ -543,7 +571,7 @@ func translateNewColumnStatement(statement string, columnTypeMap map[string]type
 	skeleton = rewriteBoolOperands(skeleton)
 	skeleton = rewriteNewColumnFuncNames(skeleton)
 
-	return restoreSQLLiterals(restoreColumnReferences(skeleton, idents, columns), literals), nil
+	return restoreSQLLiterals(restoreColumnReferences(skeleton, idents, columns), literals), true, nil
 }
 
 var (
@@ -1317,8 +1345,14 @@ func rewriteIfelBranches(skeleton string, columnTypeMap map[string]types.CellDat
 			return "ifel(" + cond + ", " + asV1Number(a, ka) + ", " + asV1Number(b, kb) + ")"
 		}
 		if (ka == kindText && kb.isTyped()) || (kb == kindText && ka.isTyped()) || (ka.isTyped() && kb.isTyped() && ka != kb) {
-			a = newColumnFuncPrefix + "text(" + a + ")"
-			b = newColumnFuncPrefix + "text(" + b + ")"
+			// A branch that is already text is left as it is: wrapping it again
+			// would nest the text renderer once per level of a nested IFEL.
+			if ka != kindText {
+				a = newColumnFuncPrefix + "text(" + a + ")"
+			}
+			if kb != kindText {
+				b = newColumnFuncPrefix + "text(" + b + ")"
+			}
 		}
 		return "ifel(" + cond + ", " + a + ", " + b + ")"
 	})

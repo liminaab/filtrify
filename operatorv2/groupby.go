@@ -135,7 +135,7 @@ func (t *GroupByOperator) groupBy(dataset *types.DataSetv2, typedConfig *GroupBy
 	}
 	resultTypeMap[GroupLevelColName] = types.IntType
 
-	return executeSQLQueryDuck(query, dataset, resultTypeMap)
+	return executeAggregateQuery(query, dataset, resultTypeMap)
 }
 
 // groupByAggregate is one output column that comes from the configuration's
@@ -359,15 +359,13 @@ func buildGroupByAggregates(cfg *GroupByConfiguration, headers []string, columnT
 			if !exists {
 				return nil, buildColumnNotExistsError(col)
 			}
-			// A numeric aggregate over a text column is a configuration mistake,
-			// and DuckDB reports it as a binder error naming the generated SQL
-			// ("No function matches the given name and argument types
-			// 'sum(VARCHAR)'"), which says nothing to whoever wrote the config.
-			// v1 answers 0 for it - every one of its numeric aggregators ignores
-			// the values it cannot read as a number and returns its zero seed -
-			// which is worse than an error, because 0 is indistinguishable from a
-			// column that really does add up to zero.
-			if groupByNumericMethods[strings.ToLower(sel.Method)] && !isNumericCellType(colType) {
+			// A numeric aggregate reads a text column as v1 does, value by value
+			// (a CSV column of numbers is text). Over any other non-numeric type
+			// it is a configuration mistake, and DuckDB would report it as a
+			// binder error naming the generated SQL, which says nothing to
+			// whoever wrote the config. v1 answers 0 there, which is worse than
+			// an error: 0 is indistinguishable from a column that adds up to 0.
+			if groupByNumericMethods[strings.ToLower(sel.Method)] && !isNumericCellType(colType) && colType != types.StringType {
 				return nil, fmt.Errorf("cannot apply “%s” to column “%s”: it is %s, not a number",
 					sel.Method, col, colType)
 			}
@@ -460,6 +458,14 @@ func rewriteGroupByAgg(expr string, sel *AggregateSelect, alias string, ridCol s
 	arg := quoteGroupByIdent(sel.Columns[0])
 	out := quoteGroupByIdent(alias)
 	rid := quoteGroupByIdent(ridCol)
+	// The numeric methods read a text column as v1 reads it. Their result lands in
+	// that text column, written as v1 writes the Double it holds there.
+	num := arg
+	asText := func(e string) string { return e }
+	if columnTypeMap[sel.Columns[0]] == types.StringType {
+		num = fmt.Sprintf("%s(%s)", v1NumberFunc, arg)
+		asText = func(e string) string { return fmt.Sprintf("%s(%s)", v1DoubleTextFunc, e) }
+	}
 
 	switch strings.ToLower(sel.Method) {
 	case "first":
@@ -468,16 +474,16 @@ func rewriteGroupByAgg(expr string, sel *AggregateSelect, alias string, ridCol s
 		return fmt.Sprintf("last(%s ORDER BY %s) AS %s", arg, rid, out)
 	case "sumx":
 		// COALESCE is v1's zero seed: a group with nothing to add up sums to 0.
-		return fmt.Sprintf("COALESCE(sum(%s), 0) AS %s", arg, out)
+		return fmt.Sprintf("%s AS %s", asText(fmt.Sprintf("COALESCE(sum(%s), 0)", num)), out)
 	case "average":
 		// count(*) rather than count(arg): v1 divides by every row in the group.
-		return fmt.Sprintf("( COALESCE(sum(%s), 0) / count(*) ) AS %s", arg, out)
+		return fmt.Sprintf("%s AS %s", asText(fmt.Sprintf("( COALESCE(sum(%s), 0) / count(*) )", num)), out)
 	case "median":
 		return fmt.Sprintf("%s AS %s", groupByMedianExpr(arg, columnTypeMap[sel.Columns[0]]), out)
 	case "mincol", "maxcol":
 		// v1 yields a double; DuckDB's min/max keep an integer column's type,
 		// which the result conversion would not widen on its own.
-		return fmt.Sprintf("CAST(%s(%s) AS DOUBLE) AS %s", map[string]string{"mincol": "min", "maxcol": "max"}[strings.ToLower(sel.Method)], arg, out)
+		return fmt.Sprintf("%s AS %s", asText(fmt.Sprintf("CAST(%s(%s) AS DOUBLE)", map[string]string{"mincol": "min", "maxcol": "max"}[strings.ToLower(sel.Method)], num)), out)
 	}
 	return expr
 }

@@ -10,6 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"cloud.google.com/go/civil"
+	"github.com/araddon/dateparse"
+
 	"github.com/liminaab/filtrify/types"
 )
 
@@ -88,7 +91,43 @@ func (t *FilterOperator) buildTimestampQuery(c *Criteria) (string, error) {
 		return fmt.Sprintf("%s %s todatetime('%s')", c.FieldName, c.Operator, dynamicDate), nil
 	}
 
-	return fmt.Sprintf("%s %s todatetime('%s')", c.FieldName, c.Operator, c.Value), nil
+	value, ok := timestampFilterValue(c.Value)
+	if !ok {
+		return noTimeValueQuery(c.Operator), nil
+	}
+	return fmt.Sprintf("%s %s todatetime('%s')", c.FieldName, c.Operator, value), nil
+}
+
+// timestampFilterValue reads a filter value on a timestamp column as v1's
+// todatetime does (dateparse.ParseAny: many layouts, a value without an offset
+// is UTC, one with an offset is that instant) and writes it as UTC text that
+// todatetime casts. ok is false where v1 reads no time from the value.
+func timestampFilterValue(value string) (string, bool) {
+	t, err := dateparse.ParseAny(value)
+	if err != nil {
+		return "", false
+	}
+	return t.UTC().Format("2006-01-02 15:04:05.999999"), true
+}
+
+// dateFilterValue reads a filter value on a date column as v1's todate does:
+// only yyyy-MM-dd is a date; anything else, a time of day included, is none.
+func dateFilterValue(value string) (string, bool) {
+	d, err := civil.ParseDate(value)
+	if err != nil {
+		return "", false
+	}
+	return d.String(), true
+}
+
+// noTimeValueQuery is a criterion whose value v1 reads no time or date from:
+// qlbridge then compares against no value, which only != answers, with true,
+// so != keeps every row and every other operator none.
+func noTimeValueQuery(operator string) string {
+	if operator == "IS DISTINCT FROM" {
+		return "TRUE"
+	}
+	return "FALSE"
 }
 
 func (t *FilterOperator) getDynamicDate(c *Criteria) (string, error) {
@@ -127,7 +166,11 @@ func (t *FilterOperator) buildDateQuery(c *Criteria) (string, error) {
 		return fmt.Sprintf("%s %s todate('%s')", c.FieldName, c.Operator, dynamicDate), nil
 	}
 
-	return fmt.Sprintf("%s %s todate('%s')", c.FieldName, c.Operator, c.Value), nil
+	value, ok := dateFilterValue(c.Value)
+	if !ok {
+		return noTimeValueQuery(c.Operator), nil
+	}
+	return fmt.Sprintf("%s %s todate('%s')", c.FieldName, c.Operator, value), nil
 }
 
 func (t *FilterOperator) buildComparisonQuery(c *Criteria, colType types.CellDataType) (string, error) {

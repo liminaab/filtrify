@@ -147,6 +147,12 @@ func buildNewColumnConfiguration(config string) (*NewColumnConfiguration, error)
 	if len(typedConfig.Statement) < 1 {
 		return nil, errors.New("missing statement in newcolumn configuration")
 	}
+	typedConfig.Statement = bareAliasRe.ReplaceAllString(typedConfig.Statement, "$1 AS `$2`")
 
 	return &typedConfig, nil
 }
+
+// bareAliasRe matches an alias written without backticks at the end of a
+// statement (`a` + 1 AS total). qlbridge reads a bare identifier there as the
+// column's name, so it is quoted the way every other alias is.
+var bareAliasRe = regexp.MustCompile(`(?is)^(.*?)\s+AS\s+([A-Za-z_][A-Za-z0-9_]*)\s*$`)

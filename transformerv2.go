@@ -79,6 +79,7 @@ func processTransformationv2(dataset *types.DataSetv2, step *types.Transformatio
 	}
 	if newColumn, ok := op.(*operatorv2.NewColumnOperatorv2); ok {
 		newColumn.InRun = inRun
+		newColumn.WithKinds = true
 	}
 	state, err := op.ValidateConfiguration(step.Configuration)
 	if err != nil {
@@ -89,6 +90,11 @@ func processTransformationv2(dataset *types.DataSetv2, step *types.Transformatio
 	}
 	if dataset.NumRows() == 0 {
 		return dataset.Share(), nil
+	}
+	if _, injected := injectedOperatorsv2[step.Operator]; injected {
+		// an injected operator sees the user's columns only
+		dataset = operatorv2.WithoutKindColumns(dataset)
+		defer dataset.Release()
 	}
 	transformedData, err := op.Transform(dataset, step.Configuration, otherSets)
 	if err != nil {
@@ -155,7 +161,10 @@ func Transformv2(dataset *types.DataSetv2, transformations []*types.Transformati
 		newData = next
 	}
 
-	return newData, nil
+	// Kind columns are operatorv2's own and never leave a run (see
+	// operatorv2.WithoutKindColumns).
+	defer newData.Release()
+	return operatorv2.WithoutKindColumns(newData), nil
 }
 
 func ValidateConfigurationv2(transformations []*types.TransformationStep) error {

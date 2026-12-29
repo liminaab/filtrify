@@ -89,6 +89,10 @@ type NewColumnOperatorv2 struct {
 	// against the names the run itself adds, so the step can add a column whose
 	// name an existing one has in another case; on its own, v1 refuses that.
 	InRun bool
+	// WithKinds adds the kind column of a statement whose rows v1 types one by
+	// one (see kindColumnPrefix). Transformv2 sets it; an operator called on its
+	// own returns the user's columns only.
+	WithKinds bool
 }
 
 // newColumnAggAlias is the alias the whole-table aggregate subquery is given
@@ -226,6 +230,11 @@ func (t *NewColumnOperatorv2) buildQuery(typedConfig *NewColumnConfiguration, he
 			}
 			sb.WriteString(", ")
 			sb.WriteString(wrapNewColumnResult(translated))
+			if t.WithKinds {
+				if err := writeKindColumn(&sb, plainStatement, columnTypeMap); err != nil {
+					return "", err
+				}
+			}
 		}
 		for _, agg := range aggs {
 			// An aggregate with no GROUP BY is one value for the whole table,
@@ -282,6 +291,26 @@ func (t *NewColumnOperatorv2) buildQuery(typedConfig *NewColumnConfiguration, he
 	sb.WriteString(")")
 
 	return sb.String(), nil
+}
+
+// writeKindColumn selects the kind column of the statement's column (see
+// kindColumnPrefix) when the statement is an IFEL whose branches v1 holds in
+// different types.
+func writeKindColumn(sb *strings.Builder, statement string, columnTypeMap map[string]types.CellDataType) error {
+	cfg := &NewColumnConfiguration{Statement: statement}
+	inner, alias := getSelectedStatement(cfg), findSelectedColumnName(cfg)
+	if inner == nil || alias == nil {
+		return nil
+	}
+	kinds, mixed, err := translateNewColumnKinds(*inner, columnTypeMap)
+	if err != nil || !mixed {
+		return err
+	}
+	sb.WriteString(", ")
+	sb.WriteString(kinds)
+	sb.WriteString(" AS ")
+	sb.WriteString(quoteDuckIdentifier(kindColumnName(*alias)))
+	return nil
 }
 
 func (t *NewColumnOperatorv2) buildConfiguration(config string) (*NewColumnConfiguration, error) {

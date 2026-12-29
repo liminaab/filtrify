@@ -223,7 +223,7 @@ func TestRowKeysAreNotUserData(t *testing.T) {
 		"group by it":             {step: stepOf(types.GroupBy, `{"groupby":["`+key+`"],"select":[{"columns":["Quantity"],"method":"sumx"}]}`), wantErr: key},
 		"aggregate it":            {step: stepOf(types.Aggregate, `{"groupby":["Instrument Type"],"select":[{"columns":["`+key+`"],"method":"first"}]}`), wantErr: key},
 		"aggregate into it":       {step: stepOf(types.Aggregate, `{"groupby":["`+key+`"],"select":[{"columns":["Quantity"],"method":"sumx"}]}`), wantErr: key},
-		"cumulative sum of it":    {step: stepOf(types.CumulativeSum, `{"column":"`+key+`","newColumnName":"Running"}`), wantErr: key},
+		"cumulative sum of it":    {step: stepOf(types.CumulativeSum, `{"column":"`+key+`","newColumnName":"Running"}`)},
 		"cumulative sum named it": {step: stepOf(types.CumulativeSum, `{"column":"Quantity","newColumnName":"`+key+`"}`), wantErr: "reserved"},
 		"json field":              {step: stepOf(types.JSON, `{"fields":["`+key+`","Quantity"],"targetFieldName":"Obj"}`)},
 		"json named it":           {step: stepOf(types.JSON, `{"fields":["Quantity"],"targetFieldName":"`+key+`"}`), wantErr: "reserved"},

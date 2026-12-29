@@ -152,6 +152,8 @@ func TestTimeToStringKeepsPadding(t *testing.T) {
 // function, such as a number to a time of day. v1 panics on them: it passes
 // the source value through unchanged and then type-asserts it to the target's
 // Go type. v2 writes a null for the cell and keeps the rest of the operation.
+// A date to a time of day is no such pair: v1 keeps the date's value, so the
+// time of day is midnight (TestChangeColumnTypeV1CompatKnownDifferences).
 func TestUnsupportedConversionsNullTheCell(t *testing.T) {
 	data := [][]string{
 		{"int", "long", "double", "bool", "date", "tod"},
@@ -185,7 +187,6 @@ func TestUnsupportedConversionsNullTheCell(t *testing.T) {
 		{"double", types.DoubleType, types.TimeOfDayType},
 		{"bool", types.BoolType, types.DateType},
 		{"bool", types.BoolType, types.TimeOfDayType},
-		{"date", types.DateType, types.TimeOfDayType},
 		{"tod", types.TimeOfDayType, types.IntType},
 		{"tod", types.TimeOfDayType, types.LongType},
 		{"tod", types.TimeOfDayType, types.DoubleType},

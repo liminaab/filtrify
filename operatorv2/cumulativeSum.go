@@ -31,14 +31,11 @@ func (t *CumulativeSumOperator) Transform(dataset *types.DataSetv2, config strin
 
 func (t *CumulativeSumOperator) addRunningTotal(dataset *types.DataSetv2, typedConfig *CumulativeSumConfiguration) (*types.DataSetv2, error) {
 	theColumn := dataset.GetColumn(typedConfig.Column)
-	if theColumn == nil {
-		return nil, buildColumnNotExistsError(typedConfig.Column)
-	}
 
-	// A non-numeric column has nothing to add up, so every row carries the
-	// untouched starting total - v1 reaches the same place by never finding a
-	// numeric cell to accumulate.
-	if !dataset.IsNumericType(theColumn.DataType()) {
+	// A missing or non-numeric column has nothing to add up, so every row
+	// carries the untouched starting total - v1 reaches the same place by never
+	// finding a numeric cell to accumulate.
+	if theColumn == nil || !dataset.IsNumericType(theColumn.DataType()) {
 		return dataset.AddConstantColumn(typedConfig.NewColumnName, float64(0), &arrow.Float64Type{})
 	}
 

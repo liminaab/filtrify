@@ -571,31 +571,52 @@ func TestGroupByAllNullGroup(t *testing.T) {
 	}
 }
 
-// TestGroupByNumericMethodOnText: a numeric aggregate over a non-numeric column
-// is rejected. v1 answers 0 for it, since each of its numeric aggregators skips
-// the values it cannot read as a number and returns its zero seed - and a 0
-// cannot be told apart from a column that genuinely adds up to zero. DuckDB's
-// own error for it names the generated SQL rather than the configuration, so the
-// check happens before the query is built.
+// TestGroupByNumericMethodOnText: a numeric aggregate reads a text column as v1
+// does, value by value - a CSV column of numbers is text, and text that is no
+// number adds nothing. mincol and maxcol of a group with no number are null,
+// where v1 answers its zero seed (see TestGroupByMinMaxColAreCorrected). Over a
+// column of another non-numeric type the aggregate is rejected: v1 answers 0,
+// which cannot be told apart from a column that adds up to zero, and DuckDB's own
+// error names the generated SQL rather than the configuration.
 func TestGroupByNumericMethodOnText(t *testing.T) {
 	data := [][]string{
-		{"g1", "txt", "day", "qty"},
-		{"a", "p", "2021-01-02", "1"},
-		{"a", "q", "2021-01-03", "2"},
+		{"g1", "txt", "day", "flag", "qty"},
+		{"a", "p", "2021-01-02", "true", "1"},
+		{"a", "q", "2021-01-03", "false", "2"},
 	}
 
 	for _, tc := range []struct{ method, column string }{
 		{"sumx", "txt"},
 		{"average", "txt"},
-		{"mincol", "txt"},
-		{"maxcol", "txt"},
 		{"sumx", "day"},
 		{"average", "day"},
 	} {
-		t.Run(tc.method+" of "+tc.column, func(t *testing.T) {
-			cfg, err := json.Marshal(&GroupByConfiguration{
+		t.Run(tc.method+" of "+tc.column+" reads it as v1 does", func(t *testing.T) {
+			assertSameGroupByRows(t, data, &GroupByConfiguration{
 				GroupBy: []string{"g1"},
 				Select:  []*AggregateSelect{{Columns: []string{tc.column}, Method: tc.method}},
+			})
+		})
+	}
+
+	for _, method := range []string{"mincol", "maxcol"} {
+		t.Run(method+" of txt is null", func(t *testing.T) {
+			assertGroupByRows(t, data, &GroupByConfiguration{
+				GroupBy: []string{"g1"},
+				Select:  []*AggregateSelect{{Columns: []string{"txt"}, Method: method}},
+			}, []string{
+				"1|a|<null>",
+				"2|a|p",
+				"2|a|q",
+			})
+		})
+	}
+
+	for _, method := range []string{"sumx", "average", "mincol", "maxcol"} {
+		t.Run(method+" of flag", func(t *testing.T) {
+			cfg, err := json.Marshal(&GroupByConfiguration{
+				GroupBy: []string{"g1"},
+				Select:  []*AggregateSelect{{Columns: []string{"flag"}, Method: method}},
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -611,7 +632,7 @@ func TestGroupByNumericMethodOnText(t *testing.T) {
 				if got != nil {
 					got.Release()
 				}
-				t.Errorf("expected an error: %s is not a numeric column", tc.column)
+				t.Errorf("expected an error: flag is not a numeric column")
 			}
 		})
 	}
