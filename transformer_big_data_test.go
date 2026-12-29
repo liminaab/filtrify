@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -14,19 +15,25 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-var HUNDREDTHOUSANDROWS string = "https://eforexcel.com/wp/wp-content/uploads/2017/07/100000-Sales-Records.zip"
-var ONEMILLIONROWS string = "https://eforexcel.com/wp/wp-content/uploads/2017/07/1000000%20Sales%20Records.zip"
+// bigSalesDataZip is the 100,000-row sales records sample the big-data tests
+// run over, kept in the repository so they need no network. It is the
+// "100000 Sales Records" file from
+// https://eforexcel.com/wp/wp-content/uploads/2017/07/100000-Sales-Records.zip
+// - a host that refuses Go's HTTP client, which is why it is not fetched.
+const bigSalesDataZip = "testdata/salesrecords.zip"
 
+// GetBigSalesData extracts the fixture into the test's temporary directory and
+// loads it. The CSV is not kept next to the zip: at 12 MB it is the one thing
+// in testdata git ignores.
 func GetBigSalesData(t *testing.T) [][]string {
-	// The fixture is fetched from a third-party host; when it is unavailable
-	// (offline CI, dead/rate-limited URL) skip rather than continuing with an
-	// empty dataset, which previously panicked downstream in Transform(nil).
-	if err := test.DownloadZipFileIfNotExists(HUNDREDTHOUSANDROWS, "/tmp/salesrecords.zip", "/tmp/salesrecords.csv"); err != nil {
-		t.Skipf("skipping big-data test: could not download fixture from %s: %v", HUNDREDTHOUSANDROWS, err)
+	t.Helper()
+	csvPath := filepath.Join(t.TempDir(), "salesrecords.csv")
+	if err := test.Unzip(bigSalesDataZip, csvPath); err != nil {
+		t.Fatalf("could not extract the big-data fixture %s: %v", bigSalesDataZip, err)
 	}
-	_, plainCSV, err := test.LoadCSVFileFromTestDataDir("/tmp/salesrecords.csv", false)
+	_, plainCSV, err := test.LoadCSVFileFromTestDataDir(csvPath, false)
 	if err != nil {
-		t.Skipf("skipping big-data test: could not load fixture /tmp/salesrecords.csv: %v", err)
+		t.Fatalf("could not load the big-data fixture %s: %v", bigSalesDataZip, err)
 	}
 	return plainCSV
 }

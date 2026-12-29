@@ -342,6 +342,9 @@ func checkIfTimestamp(rawData [][]string, colIndex int) (bool, types.CellDataTyp
 	// so we can be sure we are not parsing a month as a day
 	anyDayBiggerThan12 := false
 	for i := 0; i < len(rawData); i++ {
+		if len(rawData[i]) <= colIndex {
+			continue
+		}
 		cellData := rawData[i][colIndex]
 		// no need to try this cell
 		if len(cellData) == 0 {
