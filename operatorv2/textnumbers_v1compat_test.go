@@ -20,13 +20,16 @@ import (
 // number wherever a number is expected; v2 has to as well.
 
 // tnData is a CSV input as exportmanager reads it: qty and val hold numbers, but
-// are text columns. txt holds a value that is no number.
+// are text columns. txt holds a value that is no number. Each group's val has a
+// value either side of 0: v1's mincol and maxcol start the first group qlbridge
+// visits - in map order - at 0, which v2 does not copy (see GroupByOperator), so
+// over values all on one side of 0 the two agree only in some runs.
 var tnData = [][]string{
 	{"g", "qty", "val", "w", "txt"},
 	{"a", "1.5", "100", "1", "abc"},
 	{"a", "2.5", "-5", "3", "100"},
 	{"b", "", "7", "2", ""},
-	{"b", "4", "1.25", "1", "50"},
+	{"b", "4", "-1.25", "1", "50"},
 }
 
 // tnDatasets converts data for both generations without number conversion, and
